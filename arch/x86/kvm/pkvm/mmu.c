@@ -1492,6 +1492,14 @@ int pkvm_host_donate_guest(struct kvm_vcpu *vcpu, unsigned long gpa,
 		return -EPERM;
 	}
 
+#ifdef CONFIG_PKVM_INTEL
+	/* Pause pending DMA before taking MMU locks. */
+	if (!pkvm_iommu_vm_dma_ready(pkvm_vm->kvm.arch.pkvm.handle, NULL)) {
+		ret = pkvm_iommu_pause_vm_pending_dma(pkvm_vm->kvm.arch.pkvm.handle);
+		if (ret)
+			return ret;
+	}
+#endif
 	pkvm_host_mmu_lock();
 	pkvm_guest_mmu_lock(pkvm_vm);
 
@@ -1513,16 +1521,16 @@ int pkvm_host_donate_guest(struct kvm_vcpu *vcpu, unsigned long gpa,
 	}
 
 	/*
-	 * Determine whether to enforce refcount==0. If all devices for this
-	 * VM have been attached (pending_bdfs empty), allow refcount > 0
-	 * (check_zero_refcnt=false) — the pages were pinned by VFIO DMA map
-	 * and refcount will be decremented by VFIO DMA unmap later.
-	 * If devices are not fully attached, enforce refcount==0 —
-	 * refcount > 0 means VFIO has pinned pages but devices aren't
-	 * attached yet, so donate is rejected.
+	 * VFIO may have pinned these pages before donation. Allow those pins
+	 * only if every pending DMA entry for this VM is known to be blocked.
 	 */
 #ifdef CONFIG_PKVM_INTEL
-	bool check_zero_refcnt = !pkvm_iommu_vm_domains_ready(pkvm_vm->kvm.arch.pkvm.handle);
+	bool check_zero_refcnt = !pkvm_iommu_vm_dma_ready(pkvm_vm->kvm.arch.pkvm.handle, NULL);
+
+	if (check_zero_refcnt) {
+		ret = -EPERM;
+		goto unlock;
+	}
 #else
 	bool check_zero_refcnt = true;
 #endif
@@ -1974,7 +1982,10 @@ int pkvm_host_use_dma(unsigned long phys, unsigned long size,
 					 * their DMA entries blocked before pinning.
 					 */
 #ifdef CONFIG_PKVM_INTEL
-					if (!pkvm_iommu_vm_dma_ready(vm_handle, domain))
+					if (!domain)
+						ret = pkvm_iommu_vm_domains_ready(vm_handle) ?
+							0 : -EPERM;
+					else if (!pkvm_iommu_vm_dma_ready(vm_handle, domain))
 						ret = pause_pending_dma(phys, size,
 									domain, vm_handle);
 #else

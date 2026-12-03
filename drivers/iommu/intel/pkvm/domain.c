@@ -747,15 +747,19 @@ void pkvm_iommu_add_pending(struct dmar_domain *domain,
 	ptdev->dma_domain = domain;
 	ptdev->pasid = pasid;
 	ptdev->ats_qdep = info->ats_qdep;
-	pending = &domain->pending_devs[domain->pending_count++];
+	pending = &domain->pending_devs[domain->pending_count];
 	pending->bdf = ptdev->bdf;
 	pending->pasid = pasid;
-	/* A paused new entry does not imply that earlier entries are paused. */
+	/* Publish the count and the blocked state together for VM-wide readers. */
+	pkvm_spin_lock(&iommu_domain_lock);
+	domain->pending_count++;
 	domain->pending_dma_blocked = domain->vm_handle >= 0 &&
+		!READ_ONCE(info->iommu->invalidation_failed) &&
 		(domain->pending_count == 1 || domain->pending_dma_blocked);
+	pkvm_spin_unlock(&iommu_domain_lock);
 }
 
-void pkvm_iommu_remove_pending(struct dmar_domain *domain, u16 bdf, u32 pasid)
+static void remove_pending_locked(struct dmar_domain *domain, u16 bdf, u32 pasid)
 {
 	int i;
 
@@ -771,6 +775,13 @@ void pkvm_iommu_remove_pending(struct dmar_domain *domain, u16 bdf, u32 pasid)
 	}
 	if (!domain->pending_count)
 		domain->pending_dma_blocked = false;
+}
+
+void pkvm_iommu_remove_pending(struct dmar_domain *domain, u16 bdf, u32 pasid)
+{
+	pkvm_spin_lock(&iommu_domain_lock);
+	remove_pending_locked(domain, bdf, pasid);
+	pkvm_spin_unlock(&iommu_domain_lock);
 }
 
 static int set_pending_dma_enabled(struct dmar_domain *domain,
@@ -813,7 +824,39 @@ int pkvm_iommu_pause_pending_dma(struct dmar_domain *domain, int vm_handle)
 		if (ret)
 			return ret;
 	}
+	pkvm_spin_lock(&iommu_domain_lock);
 	domain->pending_dma_blocked = !!domain->pending_count;
+	pkvm_spin_unlock(&iommu_domain_lock);
+	return 0;
+}
+
+/* Caller must not hold MMU locks. Readiness is rechecked by donation. */
+int pkvm_iommu_pause_vm_pending_dma(int vm_handle)
+{
+	struct dmar_domain *domain;
+	unsigned int index;
+	int ret = 0;
+
+	for (index = 0; index < MAX_IOMMU_DOMAIN_NUM; index++) {
+		pkvm_spin_lock(&iommu_domain_lock);
+		domain = &iommu_domains[index];
+		if (!test_bit(index, iommu_domains_bitmap) ||
+		    !atomic_inc_not_zero(&domain->refcount)) {
+			pkvm_spin_unlock(&iommu_domain_lock);
+			continue;
+		}
+		pkvm_spin_unlock(&iommu_domain_lock);
+
+		pkvm_spin_lock(&domain->lock);
+		if (domain->vm_handle == vm_handle && domain->pending_count &&
+		    !domain->pending_dma_blocked)
+			ret = pkvm_iommu_pause_pending_dma(domain, vm_handle);
+		pkvm_spin_unlock(&domain->lock);
+		pkvm_put_iommu_domain(domain);
+		if (ret)
+			return ret;
+	}
+
 	return 0;
 }
 
@@ -861,6 +904,7 @@ int pkvm_iommu_attach_ptdev_locked(struct pkvm_ptdev *ptdev, int vm_handle)
 int pkvm_iommu_resume_dev_dma(struct pkvm_ptdev *ptdev, int vm_handle)
 {
 	struct dmar_domain *domain = ptdev->dma_domain;
+	bool pending_were_blocked;
 	int i, ret = -ENODEV;
 
 	if (!domain)
@@ -874,11 +918,19 @@ int pkvm_iommu_resume_dev_dma(struct pkvm_ptdev *ptdev, int vm_handle)
 		if (domain->pending_devs[i].bdf != ptdev->bdf ||
 		    domain->pending_devs[i].pasid != ptdev->pasid)
 			continue;
-		/* Guest DMA is enabled only after host BAR revocation. */
+		/* An enable can fail after setting Present. */
+		pkvm_spin_lock(&iommu_domain_lock);
+		pending_were_blocked = domain->pending_dma_blocked;
+		domain->pending_dma_blocked = false;
+		pkvm_spin_unlock(&iommu_domain_lock);
+
 		ret = set_pending_dma_enabled(domain, ptdev, true);
-		if (!ret)
-			pkvm_iommu_remove_pending(domain, ptdev->bdf,
-						  ptdev->pasid);
+		if (!ret) {
+			pkvm_spin_lock(&iommu_domain_lock);
+			domain->pending_dma_blocked = pending_were_blocked;
+			remove_pending_locked(domain, ptdev->bdf, ptdev->pasid);
+			pkvm_spin_unlock(&iommu_domain_lock);
+		}
 		break;
 	}
 out:
@@ -886,7 +938,8 @@ out:
 	return ret;
 }
 
-bool pkvm_iommu_vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain)
+static bool vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain,
+			 bool allow_blocked)
 {
 	struct dmar_domain *domain;
 	int i;
@@ -901,9 +954,10 @@ bool pkvm_iommu_vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain)
 			continue;
 		domain = &iommu_domains[i];
 		if (READ_ONCE(domain->vm_handle) != vm_handle ||
-		    !READ_ONCE(domain->pending_count))
+		    !domain->pending_count)
 			continue;
-		if (domain == mapping_domain && READ_ONCE(domain->pending_dma_blocked))
+		if (allow_blocked && (!mapping_domain || domain == mapping_domain) &&
+		    domain->pending_dma_blocked)
 			continue;
 		ready = false;
 		break;
@@ -912,7 +966,14 @@ bool pkvm_iommu_vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain)
 	return ready;
 }
 
+/* Accept blocked pending in mapping_domain, or in all VM domains if NULL. */
+bool pkvm_iommu_vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain)
+{
+	return vm_dma_ready(vm_handle, mapping_domain, true);
+}
+
+/* Require all pending lists for the VM to be empty. */
 bool pkvm_iommu_vm_domains_ready(int vm_handle)
 {
-	return pkvm_iommu_vm_dma_ready(vm_handle, NULL);
+	return vm_dma_ready(vm_handle, NULL, false);
 }
