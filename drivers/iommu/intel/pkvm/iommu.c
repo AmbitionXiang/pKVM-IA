@@ -156,8 +156,12 @@ int pkvm_iommu_p2p_domain_is_used(struct pkvm_vm *vm, struct dmar_domain *domain
 						break;
 					}
 				}
-				if (!attached)
-					return -EPERM;
+				if (!attached) {
+					if (ret == 2)
+						return -EPERM;
+					/* Paused entries can outlive VM membership. */
+					continue;
+				}
 				used |= !!ret;
 			}
 		}
