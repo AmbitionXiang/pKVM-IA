@@ -49,6 +49,20 @@ pkvm-hyp-$(CONFIG_PKVM_INTEL)	+= vmx/host_vmentry.o vmx/host_vmx.o \
 				   vmx/host_repriv.o $(kvm)/vmx/main.o \
 				   $(kvm)/vmx/vmenter.o
 pkvm-hyp-$(CONFIG_PKVM_INTEL)	+= ptdev.o iommu_map.o
+pkvm-hyp-$(CONFIG_PKVM_INTEL)	+= pci_config.o mmio_decode.o vmx/mmio.o
+pkvm-hyp-$(CONFIG_PKVM_INTEL)	+= $(kernel-x86-lib)/insn.o $(kernel-x86-lib)/inat.o
+pkvm-hyp-$(CONFIG_PKVM_INTEL)	+= $(kernel-x86-lib)/insn-eval.o
+
+# Reuse the kernel decoder and its generated attributes inside hyp.
+CFLAGS_$(kernel-x86-lib)/inat.pkvm.o += -I$(obj)
+$(obj)/$(kernel-x86-lib)/inat.pkvm.o: $(obj)/inat-tables.c
+quiet_cmd_pkvm_inat = GEN     $@
+      cmd_pkvm_inat = $(AWK) -f $(srctree)/arch/x86/tools/gen-insn-attr-x86.awk $< > $@
+$(obj)/inat-tables.c: $(srctree)/arch/x86/lib/x86-opcode-map.txt \
+		    $(srctree)/arch/x86/tools/gen-insn-attr-x86.awk FORCE
+	$(call if_changed,pkvm_inat)
+
+targets += inat-tables.c
 
 AFLAGS_$(kvm)/vmx/vmenter.pkvm.o += -iquote $(obj)
 $(obj)/$(kvm)/vmx/vmenter.pkvm.o: $(obj)/kvm-asm-offsets.h

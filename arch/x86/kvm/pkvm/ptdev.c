@@ -41,6 +41,8 @@ static struct pkvm_ptdev *__pkvm_alloc_ptdev_locked(u16 bdf)
 		__set_bit(index, ptdevs_bitmap);
 		ptdev = &pkvm_ptdev[index];
 		ptdev->bdf = bdf;
+		ptdev->pci_header_type_valid = false;
+		ptdev->cap_headers_valid = false;
 		ptdev->guest_segment = 0;
 		ptdev->guest_bdf = 0;
 		ptdev->guest_pci_id_valid = false;

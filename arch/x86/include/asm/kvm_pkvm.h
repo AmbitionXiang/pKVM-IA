@@ -25,6 +25,15 @@
 #define PKVM_MAX_PDEV_NUM		512
 #define PKVM_MAX_BOOT_PTDEV_NUM		(PKVM_MAX_PDEV_NUM + PKVM_MAX_PASID_PDEV_NUM)
 #define PKVM_MAX_DEVS_IN_SATC		16
+#define PKVM_MAX_ECAM_WINDOWS		64
+
+struct pkvm_mmio_region {
+	u64 base;
+	u64 size;
+	/* Inclusive bus range, used only by the ECAM backend. */
+	u8 start_bus;
+	u8 end_bus;
+};
 
 #define PKVM_BOOT_PTDEV_FLAG_HOST_IOMMU_LEGACY	0x1
 
@@ -60,6 +69,8 @@ struct pkvm_hyp {
 	struct kvm *host_kvm;
 	struct kvm_vcpu *host_vcpus[CONFIG_NR_CPUS];
 #ifdef CONFIG_PKVM_INTEL
+	u16 ecam_count;
+	struct pkvm_mmio_region ecam[PKVM_MAX_ECAM_WINDOWS];
 	/* Boot ptdev manifest */
 	u16 boot_ptdev_cnt;
 	struct pkvm_boot_ptdev_manifest_entry
@@ -758,7 +769,8 @@ static inline unsigned long __pkvm_pgtable_max_pages(unsigned long nr_pages)
 	return total;
 }
 
-static inline unsigned long __pkvm_pgtable_total_pages(void)
+/* A NULL context counts RAM only for early reservation and Host EPT. */
+static inline unsigned long __pkvm_pgtable_total_pages(const struct pkvm_hyp *pkvm)
 {
 	unsigned long total = 0, i;
 
@@ -768,12 +780,14 @@ static inline unsigned long __pkvm_pgtable_total_pages(void)
 		total += __pkvm_pgtable_max_pages(reg->size >> PAGE_SHIFT);
 	}
 
-	return total;
-}
+#ifdef CONFIG_PKVM_INTEL
+	if (pkvm) {
+		for (i = 0; i < pkvm->ecam_count; i++)
+			total += __pkvm_pgtable_max_pages(pkvm->ecam[i].size >> PAGE_SHIFT);
+	}
+#endif
 
-static inline unsigned long pkvm_hyp_pgtable_pages(void)
-{
-	return __pkvm_pgtable_total_pages();
+	return total;
 }
 
 static inline unsigned long __vmemmap_memblock_size(struct memblock_region *reg,
@@ -821,7 +835,7 @@ static inline unsigned long pkvm_host_pgtable_pages(void)
 	 * using the possible largest page size(e.g. 1G/2M), which significantly
 	 * reduces the memory consumption and makes sharing possible.
 	 */
-	return __pkvm_pgtable_total_pages() +
+	return __pkvm_pgtable_total_pages(NULL) +
 	       __pkvm_pgtable_max_pages(SZ_2G >> PAGE_SHIFT);
 }
 

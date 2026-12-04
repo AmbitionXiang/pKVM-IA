@@ -12,6 +12,7 @@
 #include "mmu.h"
 #include "pkvm.h"
 #include "trace.h"
+#include "pci_config.h"
 
 /*
  * Set by the host before deprivilege and used through the initialization
@@ -34,7 +35,7 @@ static int divide_memory_pool(phys_addr_t phys, unsigned long size)
 
 	pkvm_early_alloc_init(__pkvm_va(phys), size);
 
-	nr_pages = pkvm_hyp_pgtable_pages();
+	nr_pages = __pkvm_pgtable_total_pages(pkvm_hyp);
 	hyp_pgt_base = pkvm_early_alloc_contig(nr_pages);
 	if (!hyp_pgt_base)
 		return -ENOMEM;
@@ -113,7 +114,7 @@ static int back_vmemmap(phys_addr_t back_pa)
 
 static int create_hyp_mmu(const struct pkvm_mem_info infos[], int nr_infos)
 {
-	unsigned long nr_pages = pkvm_hyp_pgtable_pages();
+	unsigned long nr_pages = __pkvm_pgtable_total_pages(pkvm_hyp);
 	struct memblock_region *reg;
 	unsigned int i;
 	int ret;
@@ -253,6 +254,10 @@ static int initialize_global(struct pkvm_mem_info infos[], int nr_infos)
 		if (ret)
 			return ret;
 	}
+
+	ret = pkvm_pci_config_init();
+	if (ret)
+		return ret;
 
 	return hyp_global_init ? hyp_global_init() : 0;
 }

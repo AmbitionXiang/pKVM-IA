@@ -16,6 +16,8 @@
 #include <asm/msr.h>
 #include <asm/vm86.h>
 
+/* pKVM only uses the MMIO instruction classifier below. */
+#ifndef __PKVM_HYP__
 #undef pr_fmt
 #define pr_fmt(fmt) "insn: " fmt
 
@@ -1592,6 +1594,8 @@ bool insn_decode_from_regs(struct insn *insn, struct pt_regs *regs,
 
 	return true;
 }
+
+#endif /* !__PKVM_HYP__ */
 
 /**
  * insn_decode_mmio() - Decode a MMIO instruction

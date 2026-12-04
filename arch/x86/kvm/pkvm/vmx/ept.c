@@ -10,6 +10,7 @@
 #include "ept.h"
 #include "gfp.h"
 #include "pkvm/mmu.h"
+#include "pkvm/pci_config.h"
 #include "pkvm.h"
 #include "pkvm_iommu.h"
 
@@ -465,6 +466,7 @@ static void handle_host_ept_violation_failure(struct kvm_vcpu *vcpu)
 
 void pkvm_handle_host_ept_violation(struct kvm_vcpu *vcpu)
 {
+	const struct pkvm_mmio_region *region;
 	struct range range, cur;
 	int level, ret = -EPERM;
 	unsigned long hpa, gpa;
@@ -472,6 +474,12 @@ void pkvm_handle_host_ept_violation(struct kvm_vcpu *vcpu)
 	BUG_ON(!host_ept);
 
 	gpa = vmcs_read64(GUEST_PHYSICAL_ADDRESS);
+	region = pkvm_find_mmio_region(gpa);
+	if (region) {
+		if (pkvm_handle_host_mmio_exit(vcpu, region, gpa))
+			return;
+		goto failed;
+	}
 	/*
 	 * All the memory and MMIO holes have already been mapped in the host
 	 * EPT when initialize, except for the MMIO in the high-end address.
@@ -512,7 +520,8 @@ void pkvm_handle_host_ept_violation(struct kvm_vcpu *vcpu)
 		cur.end = cur.start + size - 1;
 
 		if (range_contains(&range, &cur) && !overlaps_pvmfw(cur.start, size) &&
-		    !overlaps_iommu_mmio(cur.start, size)) {
+		    !overlaps_iommu_mmio(cur.start, size) &&
+		    !pkvm_overlaps_mmio(cur.start, size)) {
 			/*
 			 * TODO: In case the host mmu free pages are not
 			 * enough, -ENOMEM will be returned. This could be
@@ -639,6 +648,9 @@ int pkvm_host_ept_restore_mmio_idmap(unsigned long hpa, unsigned long size,
 {
 	u64 pte_prot = host_ept->pgt_ops->pte_mk_pgstate(PKVM_PAGE_OWNED) | prot;
 	int ret;
+
+	if (pkvm_overlaps_mmio(hpa, size))
+		return -EPERM;
 
 	pkvm_host_mmu_lock();
 	ret = pkvm_pgtable_map(host_ept, hpa, hpa, size, pte_prot, NULL);
