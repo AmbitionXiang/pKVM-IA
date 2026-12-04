@@ -303,6 +303,95 @@ static int __init pci_apply_final_quirks(void)
 }
 fs_initcall_sync(pci_apply_final_quirks);
 
+/* Based on the PCIe ACS override patch by Alex Williamson. */
+static bool acs_on_downstream;
+static bool acs_on_multifunction;
+
+#define NUM_ACS_IDS 16
+static struct {
+	u16 vendor;
+	u16 device;
+} acs_on_ids[NUM_ACS_IDS];
+static unsigned int max_acs_id;
+
+static int __init pcie_acs_override_setup(char *p)
+{
+	char *opt;
+
+	if (!p)
+		return -EINVAL;
+
+	while ((opt = strsep(&p, ","))) {
+		if (!strcmp(opt, "downstream")) {
+			acs_on_downstream = true;
+		} else if (!strcmp(opt, "multifunction")) {
+			acs_on_multifunction = true;
+		} else if (!strncmp(opt, "id:", 3)) {
+			char *vendor = opt + 3;
+			char *device = strchr(vendor, ':');
+			u16 vid, did;
+
+			if (!device) {
+				pr_warn("PCIe ACS override: invalid ID %s\n", opt);
+				continue;
+			}
+			*device++ = '\0';
+			if (kstrtou16(vendor, 16, &vid) ||
+			    kstrtou16(device, 16, &did)) {
+				pr_warn("PCIe ACS override: invalid ID %s:%s\n",
+					vendor, device);
+				continue;
+			}
+			if (max_acs_id == NUM_ACS_IDS) {
+				pr_warn("Out of PCIe ACS override slots (%d)\n",
+					NUM_ACS_IDS);
+				continue;
+			}
+			acs_on_ids[max_acs_id].vendor = vid;
+			acs_on_ids[max_acs_id++].device = did;
+		} else {
+			pr_warn("PCIe ACS override: unknown option %s\n", opt);
+		}
+	}
+
+	if (acs_on_downstream || acs_on_multifunction || max_acs_id)
+		pr_warn("PCIe ACS overrides enabled; may allow non-IOMMU protected peer-to-peer DMA\n");
+
+	return 0;
+}
+early_param("pcie_acs_override", pcie_acs_override_setup);
+
+static int pcie_acs_overrides(struct pci_dev *dev, u16 acs_flags)
+{
+	unsigned int i;
+
+	/* Never override legacy devices or devices with an ACS capability. */
+	if (!pci_is_pcie(dev) ||
+	    pci_find_ext_capability(dev, PCI_EXT_CAP_ID_ACS))
+		return -ENOTTY;
+
+	for (i = 0; i < max_acs_id; i++)
+		if (acs_on_ids[i].vendor == dev->vendor &&
+		    acs_on_ids[i].device == dev->device)
+			return 1;
+
+	switch (pci_pcie_type(dev)) {
+	case PCI_EXP_TYPE_DOWNSTREAM:
+	case PCI_EXP_TYPE_ROOT_PORT:
+		if (acs_on_downstream)
+			return 1;
+		break;
+	case PCI_EXP_TYPE_ENDPOINT:
+	case PCI_EXP_TYPE_UPSTREAM:
+	case PCI_EXP_TYPE_LEG_END:
+	case PCI_EXP_TYPE_RC_END:
+		if (acs_on_multifunction && dev->multifunction)
+			return 1;
+	}
+
+	return -ENOTTY;
+}
+
 /*
  * Decoding should be disabled for a PCI device during BAR sizing to avoid
  * conflict. But doing so may cause problems on host bridge and perhaps other
@@ -5195,6 +5284,8 @@ static const struct pci_dev_acs_enabled {
 	{ PCI_VENDOR_ID_ZHAOXIN, PCI_ANY_ID, pci_quirk_zhaoxin_pcie_ports_acs },
 	/* Wangxun nics */
 	{ PCI_VENDOR_ID_WANGXUN, PCI_ANY_ID, pci_quirk_wangxun_nic_acs },
+	/* Test override; keep hardware isolation quirks above this entry. */
+	{ PCI_ANY_ID, PCI_ANY_ID, pcie_acs_overrides },
 	{ 0 }
 };
 
