@@ -2137,6 +2137,8 @@ static inline struct pci_dev *pci_dev_get(struct pci_dev *dev) { return NULL; }
 #define dev_is_pf(d) (false)
 static inline bool pci_acs_enabled(struct pci_dev *pdev, u16 acs_flags)
 { return false; }
+static inline bool pci_acs_enabled_no_override(struct pci_dev *pdev, u16 acs_flags)
+{ return false; }
 static inline int pci_irqd_intx_xlate(struct irq_domain *d,
 				      struct device_node *node,
 				      const u32 *intspec,
@@ -2602,6 +2604,7 @@ static inline bool pci_dev_is_disconnected(const struct pci_dev *dev)
 
 void pci_request_acs(void);
 bool pci_acs_enabled(struct pci_dev *pdev, u16 acs_flags);
+bool pci_acs_enabled_no_override(struct pci_dev *pdev, u16 acs_flags);
 bool pci_acs_path_enabled(struct pci_dev *start,
 			  struct pci_dev *end, u16 acs_flags);
 int pci_enable_atomic_ops_to_root(struct pci_dev *dev, u32 cap_mask);

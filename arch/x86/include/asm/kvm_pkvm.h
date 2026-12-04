@@ -36,6 +36,8 @@ struct pkvm_boot_ptdev_bar_entry {
 struct pkvm_boot_ptdev_manifest_entry {
 	u16 bdf;
 	u16 flags;
+	/* Boot-local isolation group, independent of Linux IOMMU group IDs. */
+	u16 group_id;
 	struct pkvm_boot_ptdev_bar_entry bars[PCI_STD_NUM_BARS];
 };
 #endif
@@ -62,6 +64,7 @@ struct pkvm_hyp {
 #ifdef CONFIG_PKVM_INTEL
 	/* Boot ptdev manifest */
 	u16 boot_ptdev_cnt;
+	u16 boot_ptdev_group_cnt;
 	struct pkvm_boot_ptdev_manifest_entry
 		boot_ptdev_manifest[PKVM_MAX_BOOT_PTDEV_NUM];
 	/* SATC device BDF list */

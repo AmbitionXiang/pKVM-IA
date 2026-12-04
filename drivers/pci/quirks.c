@@ -5289,6 +5289,34 @@ static const struct pci_dev_acs_enabled {
 	{ 0 }
 };
 
+static int __pci_dev_specific_acs_enabled(struct pci_dev *dev,
+					  u16 acs_flags, bool allow_override)
+{
+	const struct pci_dev_acs_enabled *i;
+	int ret;
+
+	/*
+	 * Allow devices that do not expose standard PCIe ACS capabilities
+	 * or control to indicate their support here.  Multi-function express
+	 * devices which do not allow internal peer-to-peer between functions,
+	 * but do not implement PCIe ACS may wish to return true here.
+	 */
+	for (i = pci_dev_acs_enabled; i->acs_enabled; i++) {
+		if (!allow_override && i->acs_enabled == pcie_acs_overrides)
+			continue;
+		if ((i->vendor == dev->vendor ||
+		     i->vendor == (u16)PCI_ANY_ID) &&
+		    (i->device == dev->device ||
+		     i->device == (u16)PCI_ANY_ID)) {
+			ret = i->acs_enabled(dev, acs_flags);
+			if (ret >= 0)
+				return ret;
+		}
+	}
+
+	return -ENOTTY;
+}
+
 /*
  * pci_dev_specific_acs_enabled - check whether device provides ACS controls
  * @dev:	PCI device
@@ -5302,27 +5330,12 @@ static const struct pci_dev_acs_enabled {
  */
 int pci_dev_specific_acs_enabled(struct pci_dev *dev, u16 acs_flags)
 {
-	const struct pci_dev_acs_enabled *i;
-	int ret;
+	return __pci_dev_specific_acs_enabled(dev, acs_flags, true);
+}
 
-	/*
-	 * Allow devices that do not expose standard PCIe ACS capabilities
-	 * or control to indicate their support here.  Multi-function express
-	 * devices which do not allow internal peer-to-peer between functions,
-	 * but do not implement PCIe ACS may wish to return true here.
-	 */
-	for (i = pci_dev_acs_enabled; i->acs_enabled; i++) {
-		if ((i->vendor == dev->vendor ||
-		     i->vendor == (u16)PCI_ANY_ID) &&
-		    (i->device == dev->device ||
-		     i->device == (u16)PCI_ANY_ID)) {
-			ret = i->acs_enabled(dev, acs_flags);
-			if (ret >= 0)
-				return ret;
-		}
-	}
-
-	return -ENOTTY;
+int pci_dev_specific_acs_enabled_no_override(struct pci_dev *dev, u16 acs_flags)
+{
+	return __pci_dev_specific_acs_enabled(dev, acs_flags, false);
 }
 
 /* Config space offset of Root Complex Base Address register */

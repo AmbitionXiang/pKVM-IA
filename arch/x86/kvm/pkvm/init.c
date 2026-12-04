@@ -11,6 +11,7 @@
 #include "memory.h"
 #include "mmu.h"
 #include "pkvm.h"
+#include "ptdev_group.h"
 #include "trace.h"
 
 /*
@@ -247,6 +248,12 @@ static int initialize_global(struct pkvm_mem_info infos[], int nr_infos)
 	 * guest VMs.
 	 */
 	kvm_init_xstate_sizes();
+
+#ifdef CONFIG_PKVM_INTEL
+	ret = pkvm_init_ptdev_groups();
+	if (ret)
+		return ret;
+#endif
 
 	if (hyp_iommu_init) {
 		ret = hyp_iommu_init();
