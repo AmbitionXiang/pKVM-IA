@@ -5,6 +5,7 @@
 #include "early_alloc.h"
 #include "gfp.h"
 #include "mmu.h"
+#include "pci_config.h"
 #include "pgtable.h"
 #include "pkvm.h"
 #include "ptdev.h"
@@ -85,7 +86,7 @@ static u64 hyp_mmu_pte_to_prot(void *ptep)
 	return (u64)pte_flags(pte_clear_flags(*(pte_t *)ptep, _PAGE_PSE));
 }
 
-static int hyp_mmu_vaddr_to_index(unsigned long vaddr, int level)
+int hyp_mmu_vaddr_to_index(unsigned long vaddr, int level)
 {
 	return (vaddr >> page_level_shift(level)) & ((1UL << PTE_SHIFT) - 1);
 }
@@ -741,6 +742,23 @@ static bool is_valid_addr_range(unsigned long addr, unsigned long size, bool pag
 	return page_aligned ? PAGE_ALIGNED(addr) && PAGE_ALIGNED(size) : true;
 }
 
+/* Snapshot only Host-owned RAM while ownership cannot change underneath us. */
+int pkvm_read_host_ram(u64 phys, void *dest, unsigned int size)
+{
+	int ret;
+
+	if (size > PAGE_SIZE || !is_valid_addr_range(phys, size, false))
+		return -EINVAL;
+	pkvm_host_mmu_lock();
+	ret = check_host_mem_pgstate_mask(phys, size,
+					  BIT(PKVM_PAGE_OWNED) | BIT(PKVM_PAGE_SHARED_OWNED),
+					  PKVM_ID_HOST, false);
+	if (!ret)
+		memcpy(dest, __pkvm_va(phys), size);
+	pkvm_host_mmu_unlock();
+	return ret;
+}
+
 static int need_memcache_topup(struct pkvm_memcache *mc, unsigned long size,
 			       unsigned long *need_pages)
 {
@@ -1263,6 +1281,9 @@ int pkvm_hyp_donate_host_mmio_locked(unsigned long phys, unsigned long size)
 	u64 prot = host_mmu.pgt_ops->pte_mk_pgstate(PKVM_PAGE_OWNED) |
 		   host_mmu_pte_prot(true, true);
 	int ret;
+
+	if (pkvm_overlaps_mmio(phys, size))
+		return -EPERM;
 
 	if (!is_valid_addr_range(phys, size, true))
 		return -EINVAL;

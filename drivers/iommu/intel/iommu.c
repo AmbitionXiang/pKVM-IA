@@ -33,6 +33,7 @@
 
 #ifdef __PKVM_HYP__
 #include "pkvm/memory.h"
+#include "pkvm/pci_config.h"
 #undef phys_to_virt
 #define phys_to_virt __pkvm_va
 #undef virt_to_phys
@@ -1925,6 +1926,10 @@ static int __domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
 #endif
 
 #ifdef __PKVM_HYP__
+	if (pkvm_overlaps_mmio(phys_pfn << VTD_PAGE_SHIFT,
+			       nr_pages * VTD_PAGE_SIZE))
+		return -EPERM;
+
 	if (peer) {
 		/* Only validated BAR MMIO may bypass Host ownership and pinning. */
 		if (!is_mmio_range(phys_pfn << VTD_PAGE_SHIFT,

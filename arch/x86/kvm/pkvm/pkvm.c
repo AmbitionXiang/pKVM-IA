@@ -9,6 +9,7 @@
 #include "mem_protect.h"
 #include "memory.h"
 #include "mmu.h"
+#include "pci_config.h"
 #include "panic.h"
 #include "pkvm.h"
 #include "trace.h"
@@ -1861,6 +1862,9 @@ static int pkvm_vm_mmu_map(unsigned long gpa, unsigned long hpa,
 
 	if (!vcpu)
 		return -EINVAL;
+
+	if (pkvm_overlaps_mmio(hpa, size))
+		return -EPERM;
 
 	ret = pkvm_guest_mmu_refill_memcache(to_pkvm_vcpu(vcpu));
 	if (ret)

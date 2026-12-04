@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 #define pr_fmt(fmt) "pkvm: " fmt
 
+#include <linux/acpi.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/extable.h>
+#include <linux/ioport.h>
 #include <linux/pci.h>
+#include <linux/pci-ecam.h>
 #include <asm/e820/api.h>
 #include <asm/pkvm_image.h>
 #include <asm/setup.h>
+#include <asm/pci_x86.h>
 #include <asm/set_memory.h>
 #include "pkvm_constants.h"
 #include "vmx.h"
@@ -81,11 +85,59 @@ static unsigned int intercept_w_msrs[] = {
 	MSR_IA32_TSX_CTRL,
 };
 
-u64 pkvm_total_reserve_pages(void)
+static unsigned long __init count_mcfg_pgtable_pages(const struct acpi_table_header *header)
+{
+	const struct acpi_table_mcfg *mcfg = (const void *)header;
+	const struct acpi_mcfg_allocation *windows = (const void *)(mcfg + 1);
+	unsigned long total = 0;
+	unsigned int entries, i;
+
+	if (header->length < sizeof(*mcfg) ||
+	    (header->length - sizeof(*mcfg)) % sizeof(*windows))
+		return 0;
+	entries = (header->length - sizeof(*mcfg)) / sizeof(*windows);
+	if (!entries || entries > PKVM_MAX_ECAM_WINDOWS)
+		return 0;
+
+	for (i = 0; i < entries; i++) {
+		unsigned long buses;
+
+		if (windows[i].pci_segment ||
+		    windows[i].start_bus_number > windows[i].end_bus_number)
+			return 0;
+		buses = windows[i].end_bus_number - windows[i].start_bus_number + 1;
+		total += __pkvm_pgtable_max_pages(buses <<
+						(PCIE_ECAM_BUS_SHIFT - PAGE_SHIFT));
+	}
+	return total;
+}
+
+static unsigned long __init estimate_ecam_pgtable_pages(void)
+{
+	struct acpi_table_header *header;
+	unsigned long pages;
+
+	/* PCI discovery runs after this early memblock reservation. */
+	if (!acpi_disabled &&
+	    ACPI_SUCCESS(acpi_get_table(ACPI_SIG_MCFG, 0, &header))) {
+		pages = count_mcfg_pgtable_pages(header);
+		acpi_put_table(header);
+		if (pages)
+			return pages;
+	}
+
+	pages = __pkvm_pgtable_max_pages(
+		((unsigned long)U8_MAX + 1) << (PCIE_ECAM_BUS_SHIFT - PAGE_SHIFT));
+	/* Without MCFG, allow fragmentation into every supported ECAM window. */
+	return pages + (PKVM_MAX_ECAM_WINDOWS - 1) * __pkvm_pgtable_max_pages(1);
+}
+
+u64 __init pkvm_total_reserve_pages(void)
 {
 	u64 total = pkvm_vmx_data_pages();
 
-	total += pkvm_hyp_pgtable_pages();
+	total += __pkvm_pgtable_total_pages(NULL);
+	total += estimate_ecam_pgtable_pages();
 	total += pkvm_host_pgtable_pages();
 	total += pkvm_vmemmap_pages(PKVM_VMEMMAP_ENTRY_SIZE);
 
@@ -1430,12 +1482,65 @@ static int __init pkvm_firmware_rmem_clear(void)
 	return 0;
 }
 
+static int __init pkvm_host_validate_ecam(void)
+{
+#ifdef CONFIG_PCI_MMCONFIG
+	struct pci_mmcfg_region *cfg;
+
+	/* The trusted manifest and hyp policies require the standard ECAM layout. */
+	if (raw_pci_ext_ops != &pci_mmcfg || list_empty(&pci_mmcfg_list))
+		return -EOPNOTSUPP;
+	list_for_each_entry(cfg, &pci_mmcfg_list, list)
+		if (cfg->segment || !cfg->virt)
+			return -EOPNOTSUPP;
+
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int __init build_ecam_manifest(struct pkvm_hyp *pkvm)
+{
+	struct pci_mmcfg_region *cfg;
+	u64 required_pages;
+
+	list_for_each_entry(cfg, &pci_mmcfg_list, list) {
+		struct pkvm_mmio_region *region;
+
+		if (cfg->segment || pkvm->ecam_count == PKVM_MAX_ECAM_WINDOWS)
+			return -EOPNOTSUPP;
+		region = &pkvm->ecam[pkvm->ecam_count++];
+		region->base = cfg->res.start;
+		region->size = resource_size(&cfg->res);
+		region->start_bus = cfg->start_bus;
+		region->end_bus = cfg->end_bus;
+	}
+	if (!pkvm->ecam_count)
+		return -ENODEV;
+	/* Check the actual allocation, including any PMD-alignment headroom. */
+	required_pages = pkvm_vmx_data_pages();
+	required_pages += __pkvm_pgtable_total_pages(pkvm);
+	required_pages += pkvm_host_pgtable_pages();
+	required_pages += pkvm_vmemmap_pages(PKVM_VMEMMAP_ENTRY_SIZE);
+	if (required_pages > (pkvm_mem_size >> PAGE_SHIFT)) {
+		pr_err("pKVM needs %llu pages including ECAM, only %llu reserved\n",
+		       required_pages, pkvm_mem_size >> PAGE_SHIFT);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
 static int __init build_boot_ptdev_manifest(struct pkvm_hyp *pkvm)
 {
 	struct pci_dev *pdev = NULL;
 	struct dmar_drhd_unit *drhd;
 	int cnt = 0;
+	int ret;
 
+	ret = build_ecam_manifest(pkvm);
+	if (ret)
+		return ret;
 	memset(pkvm->boot_ptdev_manifest, 0, sizeof(pkvm->boot_ptdev_manifest));
 	pkvm->boot_ptdev_cnt = 0;
 
@@ -1443,15 +1548,18 @@ static int __init build_boot_ptdev_manifest(struct pkvm_hyp *pkvm)
 		struct pkvm_boot_ptdev_manifest_entry *entry;
 		int bar;
 
+		if (pci_domain_nr(pdev->bus)) {
+			pci_dev_put(pdev);
+			return -EOPNOTSUPP;
+		}
 		if (cnt == PKVM_MAX_BOOT_PTDEV_NUM) {
 			pr_err("pkvm: too many boot ptdevs to be tracked\n");
+			pci_dev_put(pdev);
 			return -EINVAL;
 		}
 
 		entry = &pkvm->boot_ptdev_manifest[cnt++];
 		entry->bdf = pci_dev_id(pdev);
-		entry->flags = 0;
-		memset(entry->bars, 0, sizeof(entry->bars));
 
 		drhd = dmar_find_matched_drhd_unit(pdev);
 		if (drhd && !sm_supported(drhd->iommu))
@@ -1569,6 +1677,9 @@ int __init vmx_pkvm_init(void)
 		goto repriv_cpus;
 
 	ret = pkvm_hyp_init();
+	if (ret)
+		goto repriv_cpus;
+	ret = pkvm_host_validate_ecam();
 	if (ret)
 		goto repriv_cpus;
 	static_branch_enable(&pkvm_enabled_key);

@@ -4,6 +4,7 @@
 #ifndef _PKVM_PTDEV_H_
 #define _PKVM_PTDEV_H_
 
+#include <linux/bitmap.h>
 #include <linux/pci_regs.h>
 
 #include "pkvm.h"
@@ -53,6 +54,12 @@ struct pkvm_ptdev {
 	atomic_t refcount;
 	struct hlist_node hnode;
 	u16 bdf;
+	u8 pci_header_type;
+	bool pci_header_type_valid;
+	/* Cached under lock: one bit per 4-byte-aligned capability start. */
+	bool cap_headers_valid;
+	bool ext_cfg_aliased;
+	DECLARE_BITMAP(cap_headers, PCI_CFG_SPACE_EXP_SIZE / sizeof(u32));
 	/* Guest identity is protected by the owning VM's lock while linked. */
 	u16 guest_segment;
 	u16 guest_bdf;

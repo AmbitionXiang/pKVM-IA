@@ -9,6 +9,9 @@
 
 extern pkvm_spinlock_t host_mmu_lock;
 
+int pkvm_read_host_ram(u64 phys, void *dest, unsigned int size);
+
+int hyp_mmu_vaddr_to_index(unsigned long vaddr, int level);
 int pkvm_hyp_mmu_init(void *pool_base, unsigned long pool_pages);
 int pkvm_hyp_mmu_switch_to_buddy(void *pool_base, unsigned long pool_pages);
 void pkvm_hyp_mmu_load(void);
