@@ -10,6 +10,7 @@
 #include "pkvm/memory.h"
 #include "pkvm/vmx/ept.h"
 #include "pkvm/iommu_map.h"
+#include "pkvm/ptdev_group.h"
 #include "pkvm/ptdev.h"
 #include "../pkvm_iommu.h"
 #include "../iommu.h"
@@ -904,9 +905,16 @@ int pkvm_iommu_attach_ptdev_locked(struct pkvm_ptdev *ptdev, int vm_handle)
 int pkvm_iommu_resume_dev_dma(struct pkvm_ptdev *ptdev, int vm_handle)
 {
 	struct dmar_domain *domain = ptdev->dma_domain;
+	struct pkvm_ptdev_group *group = pkvm_ptdev_group_lookup(ptdev->bdf);
 	bool pending_were_blocked;
 	int i, ret = -ENODEV;
 
+	/* Group ownership alone never authorizes an unassigned member's DMA. */
+	if (!group || group->vm_handle != vm_handle || group->restoring ||
+	    ptdev->vm_handle != vm_handle || ptdev->owner != PKVM_PTDEV_OWNER_HYP ||
+	    !ptdev->guest_contract_published ||
+	    ptdev->assignment_state == PKVM_PTDEV_RESTORING)
+		return -EPERM;
 	if (!domain)
 		return ret;
 	pkvm_spin_lock(&domain->lock);

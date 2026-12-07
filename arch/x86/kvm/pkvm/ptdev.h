@@ -87,6 +87,8 @@ struct pkvm_ptdev {
 struct pkvm_ptdev *pkvm_get_ptdev(u16 bdf);
 int pkvm_get_or_create_ptdev(u16 bdf, struct pkvm_ptdev **ptdev);
 void pkvm_put_ptdev(struct pkvm_ptdev *ptdev);
+/* Group release only; caller holds the group and ptdev locks. */
+int pkvm_restore_ptdev_mmio_ranges_locked(struct pkvm_ptdev *ptdev);
 int pkvm_detach_ptdev(struct pkvm_ptdev *ptdev, struct pkvm_vm *vm);
 int pkvm_attach_ptdev(u16 bdf, struct pkvm_vm *vm);
 int pkvm_remove_ptdev(u16 bdf, struct pkvm_vm *vm);

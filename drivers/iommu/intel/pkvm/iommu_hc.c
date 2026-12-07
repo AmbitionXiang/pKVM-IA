@@ -12,6 +12,7 @@
 #include "pkvm/pkvm.h"
 #include "pkvm/debug.h"
 #include "pkvm/ptdev.h"
+#include "pkvm/ptdev_group.h"
 #include "../iommu.h"
 #include "../pasid.h"
 
@@ -30,7 +31,7 @@ int pkvm_iommu_iec_flush(u64 phys, int index, int mask, bool global)
 	return qi_flush_iec(iommu, index, mask);
 }
 
-int pkvm_iommu_clear_ce(struct clear_ce_data *data)
+static int __pkvm_iommu_clear_ce(struct clear_ce_data *data)
 {
 	struct intel_iommu *iommu = iommu_from_phys(data->phys);
 	struct device_domain_info info = { 0 };
@@ -82,6 +83,16 @@ int pkvm_iommu_clear_ce(struct clear_ce_data *data)
 	pkvm_spin_unlock(&ptdev->lock);
 	pkvm_put_ptdev(ptdev);
 
+	return ret;
+}
+
+int pkvm_iommu_clear_ce(struct clear_ce_data *data)
+{
+	int ret;
+
+	pkvm_ptdev_groups_lock();
+	ret = __pkvm_iommu_clear_ce(data);
+	pkvm_ptdev_groups_unlock();
 	return ret;
 }
 
@@ -164,6 +175,12 @@ static int iommu_set_lm_ce(struct set_lm_ce_data *data)
 	ret = pkvm_get_or_create_ptdev(PCI_DEVID(info.bus, info.devfn), &ptdev);
 	if (ret)
 		goto put_domain;
+	/* Check cold-boot ownership before the existing entry/retry checks. */
+	ret = pkvm_ptdev_group_check_setup(ptdev);
+	if (ret) {
+		pkvm_put_ptdev(ptdev);
+		goto put_domain;
+	}
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
 	/* Only one guest DMA entry may be associated with this device. */
@@ -197,7 +214,12 @@ put_domain:
 
 int pkvm_iommu_set_lm_ce(struct set_lm_ce_data *in, struct set_lm_ce_data *out)
 {
-	int ret = iommu_set_lm_ce(in);
+	int ret;
+
+	/* Serialize entry changes against group acquisition and release. */
+	pkvm_ptdev_groups_lock();
+	ret = iommu_set_lm_ce(in);
+	pkvm_ptdev_groups_unlock();
 
 	*out = *in;
 	return ret;
@@ -283,7 +305,12 @@ static int iommu_set_sm_ce(struct set_sm_ce_data *data)
 
 int pkvm_iommu_set_sm_ce(struct set_sm_ce_data *in, struct set_sm_ce_data *out)
 {
-	int ret = iommu_set_sm_ce(in);
+	int ret;
+
+	/* Serialize entry changes against group acquisition and release. */
+	pkvm_ptdev_groups_lock();
+	ret = iommu_set_sm_ce(in);
+	pkvm_ptdev_groups_unlock();
 
 	*out = *in;
 	return ret;
@@ -365,6 +392,9 @@ static int iommu_pasid_setup_fl(struct pasid_setup_fl_data *data)
 		goto put_domain;
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
+	ret = pkvm_ptdev_group_check_setup(ptdev);
+	if (ret)
+		goto unlock_setup;
 	/* Only one guest DMA entry may be associated with this device. */
 	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
 		ret = -EBUSY;
@@ -375,6 +405,7 @@ static int iommu_pasid_setup_fl(struct pasid_setup_fl_data *data)
 		if (!ret)
 			pkvm_iommu_add_pending(domain, ptdev, &info, data->pasid);
 	}
+unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
 	/* A guest entry retains both setup references until clear/teardown. */
@@ -390,7 +421,12 @@ put_domain:
 
 int pkvm_iommu_pasid_setup_fl(struct pasid_setup_fl_data *in, struct pasid_setup_fl_data *out)
 {
-	int ret = iommu_pasid_setup_fl(in);
+	int ret;
+
+	/* Serialize entry changes against group acquisition and release. */
+	pkvm_ptdev_groups_lock();
+	ret = iommu_pasid_setup_fl(in);
+	pkvm_ptdev_groups_unlock();
 
 	*out = *in;
 	return ret;
@@ -448,6 +484,9 @@ static int iommu_pasid_setup_sl(struct pasid_setup_sl_data *data)
 		goto put_domain;
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
+	ret = pkvm_ptdev_group_check_setup(ptdev);
+	if (ret)
+		goto unlock_setup;
 	/* Only one guest DMA entry may be associated with this device. */
 	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
 		ret = -EBUSY;
@@ -457,6 +496,7 @@ static int iommu_pasid_setup_sl(struct pasid_setup_sl_data *data)
 		if (!ret)
 			pkvm_iommu_add_pending(domain, ptdev, &info, data->pasid);
 	}
+unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
 	/* A guest entry retains both setup references until clear/teardown. */
@@ -472,13 +512,18 @@ put_domain:
 
 int pkvm_iommu_pasid_setup_sl(struct pasid_setup_sl_data *in, struct pasid_setup_sl_data *out)
 {
-	int ret = iommu_pasid_setup_sl(in);
+	int ret;
+
+	/* Serialize entry changes against group acquisition and release. */
+	pkvm_ptdev_groups_lock();
+	ret = iommu_pasid_setup_sl(in);
+	pkvm_ptdev_groups_unlock();
 
 	*out = *in;
 	return ret;
 }
 
-int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
+static int __pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
 {
 	struct intel_iommu *iommu = iommu_from_phys(data->phys);
 	struct device_domain_info info = { 0 };
@@ -534,6 +579,16 @@ int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
 	pkvm_spin_unlock(&ptdev->lock);
 	pkvm_put_ptdev(ptdev);
 
+	return ret;
+}
+
+int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
+{
+	int ret;
+
+	pkvm_ptdev_groups_lock();
+	ret = __pkvm_iommu_pasid_teardown(data);
+	pkvm_ptdev_groups_unlock();
 	return ret;
 }
 

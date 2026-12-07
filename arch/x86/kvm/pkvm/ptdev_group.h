@@ -12,11 +12,12 @@ struct pkvm_ptdev_group {
 	u16 id;
 	u16 nr_members;
 
-	/* Reserved for group ownership; not yet updated by attach/detach. */
+	/* Protected by the global group management lock. */
 	int vm_handle;
-	/* Includes devices being attached once group ownership is wired up. */
+	/* Count successful attaches, including devices awaiting BAR publication. */
 	u16 nr_open_devs;
-	bool host_bars_revoked;
+	/* Failed cleanup retains ownership and blocks further attachment. */
+	bool restoring;
 };
 
 /* Called once during serialized hyp global initialization. */
@@ -24,5 +25,21 @@ int pkvm_init_ptdev_groups(void);
 
 /* No reference is acquired: groups live for the hypervisor's lifetime. */
 struct pkvm_ptdev_group *pkvm_ptdev_group_lookup(u16 bdf);
+
+struct pkvm_ptdev;
+
+/* Lock before ptdev, VM, domain and IOMMU locks; never acquire in reverse. */
+void pkvm_ptdev_groups_lock(void);
+void pkvm_ptdev_groups_unlock(void);
+
+/* The following operations require the group management lock. */
+/* Acquire/release walk members: do not hold a ptdev, VM or domain lock. */
+int pkvm_ptdev_group_acquire(struct pkvm_ptdev_group *group, int vm_handle);
+int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group);
+/* Cold boot requires setup before device or group VM ownership. */
+int pkvm_ptdev_group_check_setup(struct pkvm_ptdev *ptdev);
+
+/* Takes the management lock internally, after VM-list teardown. */
+int pkvm_ptdev_groups_release_vm(int vm_handle);
 
 #endif /* __PKVM_X86_PTDEV_GROUP_H */
