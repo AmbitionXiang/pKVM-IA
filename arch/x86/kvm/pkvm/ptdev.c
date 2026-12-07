@@ -3,6 +3,7 @@
 
 #include <linux/hashtable.h>
 #include <linux/pci_regs.h>
+#include <linux/range.h>
 #include <asm/pkvm_spinlock.h>
 #include "pkvm.h"
 #include "ptdev.h"
@@ -906,6 +907,7 @@ static int pkvm_validate_ptdev_mmio_metadata_locked(
 static int pkvm_publish_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 						   struct pkvm_ptdev *ptdev)
 {
+	struct range ranges[KVM_PROTECTED_VM_PTDEV_MMIO_MAX_RANGES];
 	u16 idx;
 	int ret, restore_ret;
 
@@ -917,6 +919,21 @@ static int pkvm_publish_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 	ret = pkvm_revoke_ptdev_bars_locked(ptdev);
 	if (ret)
 		return ret;
+
+	for (idx = 0; idx < ptdev->touched_mmio_range_count; idx++) {
+		const struct pkvm_ptdev_mmio_range_state *range =
+			&ptdev->touched_mmio_ranges[idx];
+
+		ranges[idx].start = range->hpa;
+		ranges[idx].end = range->hpa + range->size - 1;
+	}
+	/* Recheck on publication retries, including the owner == HYP fast path. */
+	ret = pkvm_iommu_revoke_host_mmio(ranges, ptdev->touched_mmio_range_count);
+	if (ret) {
+		/* Keep EPT protection and allow identical metadata to retry. */
+		ptdev->assignment_state = PKVM_PTDEV_ATTACHING;
+		return ret;
+	}
 
 	if (!pkvm_ptdev_allows_guest_bar_mapping_locked(ptdev))
 		return -EAGAIN;

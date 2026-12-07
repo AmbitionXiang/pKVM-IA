@@ -32,6 +32,7 @@ struct dmar_domain;
 struct device_domain_info;
 struct pkvm_ptdev;
 struct pkvm_vm;
+struct range;
 struct irte;
 
 #ifdef CONFIG_PKVM_INTEL
@@ -192,6 +193,10 @@ int pkvm_domain_range_empty(struct dmar_domain *domain, unsigned long pfn,
 			    unsigned long pages);
 int pkvm_domain_map_peer(struct dmar_domain *domain, unsigned long iov_pfn,
 			 unsigned long phys_pfn, unsigned long pages);
+int pkvm_domain_unmap_mmio(struct dmar_domain *domain,
+			   const struct range *ranges, unsigned int nr_ranges);
+int pkvm_iommu_revoke_host_mmio(const struct range *ranges, unsigned int nr_ranges);
+int pkvm_iommu_invalidation_error(void);
 
 bool overlaps_iommu_mmio(unsigned long phys, unsigned long size);
 bool is_dev_in_satc(u16 bdf);

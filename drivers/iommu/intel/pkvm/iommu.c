@@ -1099,3 +1099,14 @@ void pkvm_iommu_pt_flush(unsigned long paddr, unsigned long size)
 	if (pt_domain.qi_batch)
 		cache_tag_flush_range(&pt_domain, paddr, paddr + size - 1, 0);
 }
+
+/* A failed entry teardown can already have removed its domain cache tags. */
+int pkvm_iommu_invalidation_error(void)
+{
+	int i;
+
+	for (i = 0; i < nr_iommus; i++)
+		if (READ_ONCE(iommus[i].invalidation_failed))
+			return -EIO;
+	return 0;
+}

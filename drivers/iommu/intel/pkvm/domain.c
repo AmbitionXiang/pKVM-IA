@@ -3,6 +3,7 @@
 
 
 #include <linux/hashtable.h>
+#include <linux/range.h>
 #include <asm/pkvm_spinlock.h>
 #include "pkvm.h"
 #include "pkvm/ptdev.h"
@@ -732,6 +733,54 @@ int pkvm_iommu_domain_unmap(u64 pgd_gpa, u64 start_pfn, u64 last_pfn)
 	pkvm_put_iommu_domain(domain);
 
 	return 0;
+}
+
+/* Caller has revoked every range in host EPT and holds no MMU locks. */
+int pkvm_iommu_revoke_host_mmio(const struct range *ranges, unsigned int nr_ranges)
+{
+	struct dmar_domain *domain;
+	unsigned int index, r;
+	int ret = 0;
+
+	/* The HPA walker clears MMIO directly, without releasing RAM DMA pins. */
+	for (r = 0; r < nr_ranges; r++) {
+		u64 start = ranges[r].start;
+		u64 end = ranges[r].end;
+
+		if (end < start || end == U64_MAX || !PAGE_ALIGNED(start) ||
+		    !PAGE_ALIGNED(end + 1) || !is_mmio_range(start, end - start + 1))
+			return -EINVAL;
+	}
+
+	/* pt_domain uses host EPT; only its cached translations need revoking. */
+	for (r = 0; r < nr_ranges; r++)
+		pkvm_iommu_pt_flush(ranges[r].start,
+				    ranges[r].end - ranges[r].start + 1);
+
+	for (index = 0; index < MAX_IOMMU_DOMAIN_NUM; index++) {
+		pkvm_spin_lock(&iommu_domain_lock);
+		domain = &iommu_domains[index];
+		if (!test_bit(index, iommu_domains_bitmap) ||
+		    !atomic_inc_not_zero(&domain->refcount)) {
+			pkvm_spin_unlock(&iommu_domain_lock);
+			continue;
+		}
+		pkvm_spin_unlock(&iommu_domain_lock);
+
+		/* Wait for maps which passed the EPT check before revocation. */
+		pkvm_spin_lock(&domain->lock);
+		if (domain->vm_handle == PKVM_DOMAIN_HOST)
+			ret = pkvm_domain_unmap_mmio(domain, ranges, nr_ranges);
+		pkvm_spin_unlock(&domain->lock);
+		pkvm_put_iommu_domain(domain);
+		if (ret)
+			break;
+	}
+
+	/* Check even on a retry with no PTEs left, or after cache tags disappear. */
+	if (pkvm_iommu_invalidation_error())
+		return -EIO;
+	return ret;
 }
 
 /* Caller holds both locks and retains its ptdev/domain references on success. */
