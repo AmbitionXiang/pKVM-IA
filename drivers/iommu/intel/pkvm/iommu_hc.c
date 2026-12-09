@@ -183,7 +183,7 @@ static int iommu_set_lm_ce(struct set_lm_ce_data *data)
 	}
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
-	/* Only one guest DMA entry may be associated with this device. */
+	/* Only one DMA entry may be associated with this device. */
 	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
 		ret = -EBUSY;
 	} else {
@@ -194,8 +194,8 @@ static int iommu_set_lm_ce(struct set_lm_ce_data *data)
 	}
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
-	/* A guest entry retains both setup references until clear/teardown. */
-	if (ret || domain == &pt_domain)
+	/* Successful setup retains the ptdev until clear/teardown. */
+	if (ret)
 		pkvm_put_ptdev(ptdev);
 
 put_domain:
@@ -395,7 +395,7 @@ static int iommu_pasid_setup_fl(struct pasid_setup_fl_data *data)
 	ret = pkvm_ptdev_group_check_setup(ptdev);
 	if (ret)
 		goto unlock_setup;
-	/* Only one guest DMA entry may be associated with this device. */
+	/* Only one DMA entry may be associated with this device. */
 	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
 		ret = -EBUSY;
 	} else {
@@ -408,8 +408,8 @@ static int iommu_pasid_setup_fl(struct pasid_setup_fl_data *data)
 unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
-	/* A guest entry retains both setup references until clear/teardown. */
-	if (ret || domain == &pt_domain)
+	/* Successful setup retains the ptdev until clear/teardown. */
+	if (ret)
 		pkvm_put_ptdev(ptdev);
 
 put_domain:
@@ -487,7 +487,7 @@ static int iommu_pasid_setup_sl(struct pasid_setup_sl_data *data)
 	ret = pkvm_ptdev_group_check_setup(ptdev);
 	if (ret)
 		goto unlock_setup;
-	/* Only one guest DMA entry may be associated with this device. */
+	/* Only one DMA entry may be associated with this device. */
 	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
 		ret = -EBUSY;
 	} else {
@@ -499,8 +499,8 @@ static int iommu_pasid_setup_sl(struct pasid_setup_sl_data *data)
 unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
-	/* A guest entry retains both setup references until clear/teardown. */
-	if (ret || domain == &pt_domain)
+	/* Successful setup retains the ptdev until clear/teardown. */
+	if (ret)
 		pkvm_put_ptdev(ptdev);
 
 put_domain:

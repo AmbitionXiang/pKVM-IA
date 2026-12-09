@@ -790,13 +790,15 @@ void pkvm_iommu_add_pending(struct dmar_domain *domain,
 {
 	struct pkvm_pending_ptdev *pending;
 
-	if (domain == &pt_domain)
-		return;
-
 	ptdev->iommu = info->iommu;
 	ptdev->dma_domain = domain;
 	ptdev->pasid = pasid;
 	ptdev->ats_qdep = info->ats_qdep;
+
+	/* Track host-EPT entries without adding them to the pending list. */
+	if (domain == &pt_domain)
+		return;
+
 	pending = &domain->pending_devs[domain->pending_count];
 	pending->bdf = ptdev->bdf;
 	pending->pasid = pasid;

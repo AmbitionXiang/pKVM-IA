@@ -61,7 +61,7 @@ struct pkvm_ptdev {
 
 	pkvm_spinlock_t lock;
 
-	/* One guest DMA entry per device; protected by lock until clear/teardown. */
+	/* One DMA entry per device; protected by lock until clear/teardown. */
 	struct intel_iommu *iommu;
 	struct dmar_domain *dma_domain;
 	u32 pasid;
