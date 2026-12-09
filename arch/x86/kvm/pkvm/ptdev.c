@@ -60,6 +60,7 @@ static struct pkvm_ptdev *__pkvm_alloc_ptdev_locked(u16 bdf)
 		       sizeof(ptdev->touched_mmio_ranges));
 		memset(&ptdev->mmio_metadata, 0, sizeof(ptdev->mmio_metadata));
 		INIT_LIST_HEAD(&ptdev->vm_node);
+		INIT_LIST_HEAD(&ptdev->group_node);
 		atomic_set(&ptdev->refcount, 1);
 		pkvm_spin_lock_init(&ptdev->lock);
 		hash_add(ptdev_hasht, &ptdev->hnode, bdf);
@@ -458,7 +459,7 @@ static int pkvm_restore_ptdev_bars_locked(struct pkvm_vm *vm,
 static int pkvm_withdraw_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 						     struct pkvm_ptdev *ptdev);
 
-/* A successful detach drops the reference retained by attach. */
+/* Detach drops the attach reference; group release drops the group reference. */
 int pkvm_detach_ptdev(struct pkvm_ptdev *ptdev, struct pkvm_vm *vm)
 {
 	struct pkvm_ptdev_group *group;
@@ -743,6 +744,11 @@ int pkvm_attach_ptdev(u16 bdf, struct pkvm_vm *vm)
 	ptdev->vm_handle = vm_handle;
 	ptdev->assignment_state = PKVM_PTDEV_ATTACHING;
 	list_add_tail(&ptdev->vm_node, &vm->ptdev_head);
+	/* Reattach reuses the reference retained until the group returns BARs. */
+	if (list_empty(&ptdev->group_node)) {
+		atomic_inc(&ptdev->refcount);
+		list_add_tail(&ptdev->group_node, &group->retained_devs);
+	}
 	/* The outer lock also covers the in-progress attach reservation. */
 	group->nr_open_devs++;
 	pkvm_spin_unlock(&vm->lock);

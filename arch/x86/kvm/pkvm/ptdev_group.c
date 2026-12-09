@@ -86,6 +86,7 @@ int pkvm_init_ptdev_groups(void)
 		group->nr_members = 0;
 		group->vm_handle = PKVM_PTDEV_GROUP_VM_UNBOUND;
 		group->nr_open_devs = 0;
+		INIT_LIST_HEAD(&group->retained_devs);
 	}
 
 	for (i = 0; i < pkvm_hyp->boot_ptdev_cnt; i++) {
@@ -186,7 +187,7 @@ static int pause_group_dma(struct pkvm_ptdev_group *group)
 
 int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group)
 {
-	unsigned int i;
+	struct pkvm_ptdev *ptdev, *tmp;
 	int ret;
 
 	/* All guest mappings must be withdrawn before restoring any host BAR. */
@@ -195,23 +196,17 @@ int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group)
 	ret = pause_group_dma(group);
 	if (ret)
 		return ret;
-	for (i = 0; i < pkvm_hyp->boot_ptdev_cnt; i++) {
-		const struct pkvm_boot_ptdev_manifest_entry *entry =
-			&pkvm_hyp->boot_ptdev_manifest[i];
-		struct pkvm_ptdev *ptdev;
-
-		if (entry->group_id != group->id)
-			continue;
-		/* Cold boot returns BARs before VFIO drops the setup references. */
-		ptdev = pkvm_get_ptdev(entry->bdf);
-		if (!ptdev)
-			continue;
+	list_for_each_entry(ptdev, &group->retained_devs, group_node) {
 		pkvm_spin_lock(&ptdev->lock);
 		ret = pkvm_restore_ptdev_mmio_ranges_locked(ptdev);
 		pkvm_spin_unlock(&ptdev->lock);
-		pkvm_put_ptdev(ptdev);
 		if (ret)
 			return ret;
+	}
+	/* Keep every group reference until all BAR ranges have been returned. */
+	list_for_each_entry_safe(ptdev, tmp, &group->retained_devs, group_node) {
+		list_del_init(&ptdev->group_node);
+		pkvm_put_ptdev(ptdev);
 	}
 	/* VFIO owns entry teardown; releasing the group never resumes DMA. */
 	group->restoring = false;

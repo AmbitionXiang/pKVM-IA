@@ -2,6 +2,7 @@
 #ifndef __PKVM_X86_PTDEV_GROUP_H
 #define __PKVM_X86_PTDEV_GROUP_H
 
+#include <linux/list.h>
 #include <linux/types.h>
 
 #define PKVM_PTDEV_GROUP_VM_UNBOUND (-1)
@@ -16,6 +17,8 @@ struct pkvm_ptdev_group {
 	int vm_handle;
 	/* Count successful attaches, including devices awaiting BAR publication. */
 	u16 nr_open_devs;
+	/* Retain attached devices, including detached ones awaiting BAR return. */
+	struct list_head retained_devs;
 	/* Failed cleanup retains ownership and blocks further attachment. */
 	bool restoring;
 };

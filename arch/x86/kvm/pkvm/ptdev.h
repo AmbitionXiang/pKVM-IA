@@ -82,6 +82,8 @@ struct pkvm_ptdev {
 	bool mmio_metadata_valid;
 	struct kvm_ptdev_mmio_metadata mmio_metadata;
 	struct list_head vm_node;
+	/* Group-owned reference until BAR return; protected by the group lock. */
+	struct list_head group_node;
 };
 
 struct pkvm_ptdev *pkvm_get_ptdev(u16 bdf);
