@@ -622,6 +622,8 @@ struct dmar_domain *pkvm_alloc_iommu_domain(struct alloc_domain_data *data,
 	return domain;
 }
 
+static int resume_host_domain_dma(struct dmar_domain *domain);
+
 static int iommu_domain_map(struct domain_map_data *data)
 {
 	struct dmar_domain *domain;
@@ -700,6 +702,9 @@ static int iommu_domain_map(struct domain_map_data *data)
 
 out_unlock:
 	pkvm_spin_unlock(&domain->lock);
+	/* A formerly UNBOUND entry may outlive the group that paused it. */
+	if (!ret && owner == PKVM_DOMAIN_HOST)
+		ret = resume_host_domain_dma(domain);
 	if (hpa_vm >= 0)
 		pkvm_put_vm_handle(hpa_vm);
 	pkvm_put_iommu_domain(domain);
@@ -783,6 +788,12 @@ int pkvm_iommu_revoke_host_mmio(const struct range *ranges, unsigned int nr_rang
 	return ret;
 }
 
+/* Caller holds the group and domain locks throughout entry installation. */
+bool pkvm_iommu_setup_dma_blocked(struct dmar_domain *domain, u16 bdf)
+{
+	return domain->vm_handle >= 0 || pkvm_ptdev_group_owned(bdf);
+}
+
 /* Caller holds both locks and retains its ptdev/domain references on success. */
 void pkvm_iommu_add_pending(struct dmar_domain *domain,
 			    struct pkvm_ptdev *ptdev,
@@ -794,6 +805,7 @@ void pkvm_iommu_add_pending(struct dmar_domain *domain,
 	ptdev->dma_domain = domain;
 	ptdev->pasid = pasid;
 	ptdev->ats_qdep = info->ats_qdep;
+	ptdev->group_dma_paused = pkvm_ptdev_group_owned(ptdev->bdf);
 
 	/* Track host-EPT entries without adding them to the pending list. */
 	if (domain == &pt_domain)
@@ -805,7 +817,7 @@ void pkvm_iommu_add_pending(struct dmar_domain *domain,
 	/* Publish the count and the blocked state together for VM-wide readers. */
 	pkvm_spin_lock(&iommu_domain_lock);
 	domain->pending_count++;
-	domain->pending_dma_blocked = domain->vm_handle >= 0 &&
+	domain->pending_dma_blocked = pkvm_iommu_setup_dma_blocked(domain, ptdev->bdf) &&
 		!READ_ONCE(info->iommu->invalidation_failed) &&
 		(domain->pending_count == 1 || domain->pending_dma_blocked);
 	pkvm_spin_unlock(&iommu_domain_lock);
@@ -913,17 +925,83 @@ int pkvm_iommu_pause_vm_pending_dma(int vm_handle)
 }
 
 /* Caller holds ptdev->lock; the association pins the domain. */
+int pkvm_iommu_check_dev_owner(struct pkvm_ptdev *ptdev, int vm_handle)
+{
+	struct dmar_domain *domain = ptdev->dma_domain;
+	int ret = 0;
+
+	if (!domain)
+		return 0;
+	pkvm_spin_lock(&domain->lock);
+	if (domain->vm_handle >= 0 && domain->vm_handle != vm_handle)
+		ret = -EPERM;
+	pkvm_spin_unlock(&domain->lock);
+	return ret;
+}
+
+/* Caller holds the group and ptdev locks; the association pins the domain. */
 int pkvm_iommu_pause_dev_dma(struct pkvm_ptdev *ptdev)
 {
 	struct dmar_domain *domain = ptdev->dma_domain;
 	int ret;
 
-	/* No guest DMA entry, or it has already been cleared successfully. */
+	/* No DMA entry, or it has already been cleared successfully. */
 	if (!domain)
 		return 0;
 	pkvm_spin_lock(&domain->lock);
 	ret = set_pending_dma_enabled(domain, ptdev, false);
 	pkvm_spin_unlock(&domain->lock);
+	return ret;
+}
+
+/* Caller holds group and ptdev locks and has returned the group's BARs. */
+int pkvm_iommu_resume_host_dma(struct pkvm_ptdev *ptdev)
+{
+	struct dmar_domain *domain = ptdev->dma_domain;
+	int ret = 0;
+
+	if (!domain || !ptdev->group_dma_paused)
+		return 0;
+	pkvm_spin_lock(&domain->lock);
+	if (domain->vm_handle == PKVM_DOMAIN_HOST) {
+		/* Enabling one pending entry invalidates the all-paused summary. */
+		pkvm_spin_lock(&iommu_domain_lock);
+		domain->pending_dma_blocked = false;
+		pkvm_spin_unlock(&iommu_domain_lock);
+		ret = set_pending_dma_enabled(domain, ptdev, true);
+		if (!ret)
+			ptdev->group_dma_paused = false;
+	}
+	pkvm_spin_unlock(&domain->lock);
+	return ret;
+}
+
+/* No domain lock held: preserve group -> ptdev -> domain lock ordering. */
+static int resume_host_domain_dma(struct dmar_domain *domain)
+{
+	int i, ret = 0;
+
+	pkvm_ptdev_groups_lock();
+	/* HOST pending entries remain until teardown; group lock pins this list. */
+	for (i = 0; i < domain->pending_count; i++) {
+		struct pkvm_ptdev *ptdev;
+		u16 bdf = domain->pending_devs[i].bdf;
+
+		if (pkvm_ptdev_group_owned(bdf))
+			continue;
+		ptdev = pkvm_get_ptdev(bdf);
+		if (!ptdev) {
+			ret = -ENODEV;
+			break;
+		}
+		pkvm_spin_lock(&ptdev->lock);
+		ret = pkvm_iommu_resume_host_dma(ptdev);
+		pkvm_spin_unlock(&ptdev->lock);
+		pkvm_put_ptdev(ptdev);
+		if (ret)
+			break;
+	}
+	pkvm_ptdev_groups_unlock();
 	return ret;
 }
 
@@ -985,6 +1063,7 @@ int pkvm_iommu_resume_dev_dma(struct pkvm_ptdev *ptdev, int vm_handle)
 
 		ret = set_pending_dma_enabled(domain, ptdev, true);
 		if (!ret) {
+			ptdev->group_dma_paused = false;
 			pkvm_spin_lock(&iommu_domain_lock);
 			domain->pending_dma_blocked = pending_were_blocked;
 			remove_pending_locked(domain, ptdev->bdf, ptdev->pasid);

@@ -39,8 +39,9 @@ void pkvm_ptdev_groups_unlock(void);
 /* Acquire/release walk members: do not hold a ptdev, VM or domain lock. */
 int pkvm_ptdev_group_acquire(struct pkvm_ptdev_group *group, int vm_handle);
 int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group);
-/* Cold boot requires setup before device or group VM ownership. */
-int pkvm_ptdev_group_check_setup(struct pkvm_ptdev *ptdev);
+/* Caller also holds ptdev->lock and the target domain's lock. */
+int pkvm_ptdev_group_check_setup(struct pkvm_ptdev *ptdev, int domain_vm_handle);
+bool pkvm_ptdev_group_owned(u16 bdf);
 
 /* Takes the management lock internally, after VM-list teardown. */
 int pkvm_ptdev_groups_release_vm(int vm_handle);

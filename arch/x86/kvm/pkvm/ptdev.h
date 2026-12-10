@@ -66,6 +66,8 @@ struct pkvm_ptdev {
 	struct dmar_domain *dma_domain;
 	u32 pasid;
 	u8 ats_qdep;
+	/* This entry is paused by group management; protected by lock. */
+	bool group_dma_paused;
 
 	int vm_handle;
 	bool guest_contract_published;

@@ -628,11 +628,15 @@ int intel_pasid_setup_first_level(struct intel_iommu *iommu,
 	}
 
 #ifdef __PKVM_HYP__
-	ret = pkvm_iommu_p2p_check_binding(domain,
-			PCI_DEVID(dev->info->bus, dev->info->devfn));
-	if (ret) {
-		spin_unlock(&iommu->lock);
-		return ret;
+	/* Paused setup is checked again when DMA is enabled at handoff. */
+	if (!pkvm_iommu_setup_dma_blocked(domain,
+					  PCI_DEVID(dev->info->bus, dev->info->devfn))) {
+		ret = pkvm_iommu_p2p_check_binding(domain,
+						   PCI_DEVID(dev->info->bus, dev->info->devfn));
+		if (ret) {
+			spin_unlock(&iommu->lock);
+			return ret;
+		}
 	}
 	ret = cache_tag_assign_domain(domain, did, dev, pasid);
 	if (ret) {
@@ -642,7 +646,8 @@ int intel_pasid_setup_first_level(struct intel_iommu *iommu,
 #endif
 	pasid_pte_config_first_level(iommu, pte, fsptptr, did, flags);
 #ifdef __PKVM_HYP__
-	if (domain->vm_handle < 0)
+	if (!pkvm_iommu_setup_dma_blocked(domain,
+					  PCI_DEVID(dev->info->bus, dev->info->devfn)))
 		pasid_set_present(pte);
 #endif
 
@@ -741,11 +746,15 @@ int intel_pasid_setup_second_level(struct intel_iommu *iommu,
 	}
 
 #ifdef __PKVM_HYP__
-	ret = pkvm_iommu_p2p_check_binding(domain,
-			PCI_DEVID(dev->info->bus, dev->info->devfn));
-	if (ret) {
-		spin_unlock(&iommu->lock);
-		return ret;
+	/* Paused setup is checked again when DMA is enabled at handoff. */
+	if (!pkvm_iommu_setup_dma_blocked(domain,
+					  PCI_DEVID(dev->info->bus, dev->info->devfn))) {
+		ret = pkvm_iommu_p2p_check_binding(domain,
+						   PCI_DEVID(dev->info->bus, dev->info->devfn));
+		if (ret) {
+			spin_unlock(&iommu->lock);
+			return ret;
+		}
 	}
 	ret = cache_tag_assign_domain(domain, did, dev, pasid);
 	if (ret) {
@@ -756,7 +765,8 @@ int intel_pasid_setup_second_level(struct intel_iommu *iommu,
 	pasid_pte_config_second_level(iommu, pte, pgd_val, domain->agaw,
 				      did, domain->dirty_tracking);
 #ifdef __PKVM_HYP__
-	if (domain->vm_handle < 0)
+	if (!pkvm_iommu_setup_dma_blocked(domain,
+					  PCI_DEVID(dev->info->bus, dev->info->devfn)))
 		pasid_set_present(pte);
 #endif
 	spin_unlock(&iommu->lock);

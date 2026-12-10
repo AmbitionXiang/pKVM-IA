@@ -122,8 +122,8 @@ struct pkvm_ptdev_group *pkvm_ptdev_group_lookup(u16 bdf)
 	return NULL;
 }
 
-/* Validate setup for the complete group before claiming it and pausing DMA. */
-static int validate_group_acquire(struct pkvm_ptdev_group *group)
+/* Check existing members without requiring unused devices to have an entry. */
+static int validate_group_acquire(struct pkvm_ptdev_group *group, int vm_handle)
 {
 	unsigned int i;
 
@@ -135,21 +135,16 @@ static int validate_group_acquire(struct pkvm_ptdev_group *group)
 
 		if (entry->group_id != group->id)
 			continue;
-		/* First assignment requires setup for every member of the real group. */
 		ptdev = pkvm_get_ptdev(entry->bdf);
-		if (!ptdev) {
-			pkvm_err("group %u: missing setup for bdf=0x%x\n",
-				 group->id, entry->bdf);
-			return -ENODEV;
-		}
-		if (!ptdev->dma_domain || !ptdev->iommu) {
-			pkvm_err("group %u: missing DMA association for bdf=0x%x\n",
-				 group->id, entry->bdf);
-			ret = -ENODEV;
-		} else if (ptdev->vm_handle >= 0) {
-			/* No member may be attached before the group is claimed. */
+		if (!ptdev)
+			continue;
+		pkvm_spin_lock(&ptdev->lock);
+		/* No member may be attached before the group is claimed. */
+		if (ptdev->vm_handle >= 0)
 			ret = -EBUSY;
-		}
+		else
+			ret = pkvm_iommu_check_dev_owner(ptdev, vm_handle);
+		pkvm_spin_unlock(&ptdev->lock);
 		pkvm_put_ptdev(ptdev);
 		if (ret)
 			return ret;
@@ -158,7 +153,7 @@ static int validate_group_acquire(struct pkvm_ptdev_group *group)
 }
 
 /* The outer group lock keeps setup associations stable during this walk. */
-static int pause_group_dma(struct pkvm_ptdev_group *group)
+static int set_group_dma(struct pkvm_ptdev_group *group, bool enabled)
 {
 	unsigned int i;
 
@@ -170,13 +165,19 @@ static int pause_group_dma(struct pkvm_ptdev_group *group)
 
 		if (entry->group_id != group->id)
 			continue;
-		/* All members were checked at acquisition; later absence means clear. */
+		/* An absent ptdev has no configured DMA entry. */
 		ptdev = pkvm_get_ptdev(entry->bdf);
 		if (!ptdev)
 			continue;
 		pkvm_spin_lock(&ptdev->lock);
 		/* Reuse mode selection, cache invalidation and failure checks. */
-		ret = pkvm_iommu_pause_dev_dma(ptdev);
+		if (enabled) {
+			ret = pkvm_iommu_resume_host_dma(ptdev);
+		} else {
+			ret = pkvm_iommu_pause_dev_dma(ptdev);
+			if (!ret && ptdev->dma_domain)
+				ptdev->group_dma_paused = true;
+		}
 		pkvm_spin_unlock(&ptdev->lock);
 		pkvm_put_ptdev(ptdev);
 		if (ret)
@@ -193,7 +194,7 @@ int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group)
 	/* All guest mappings must be withdrawn before restoring any host BAR. */
 	/* Keep ownership on failure so teardown can retry the remaining cleanup. */
 	group->restoring = true;
-	ret = pause_group_dma(group);
+	ret = set_group_dma(group, false);
 	if (ret)
 		return ret;
 	list_for_each_entry(ptdev, &group->retained_devs, group_node) {
@@ -203,15 +204,35 @@ int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group)
 		if (ret)
 			return ret;
 	}
+	/* Include host-only members which never acquired an attach reference. */
+	ret = set_group_dma(group, true);
+	if (ret)
+		return ret;
 	/* Keep every group reference until all BAR ranges have been returned. */
 	list_for_each_entry_safe(ptdev, tmp, &group->retained_devs, group_node) {
 		list_del_init(&ptdev->group_node);
 		pkvm_put_ptdev(ptdev);
 	}
-	/* VFIO owns entry teardown; releasing the group never resumes DMA. */
+	/* Guest entries stay paused until VFIO tears them down. */
 	group->restoring = false;
 	group->vm_handle = PKVM_PTDEV_GROUP_VM_UNBOUND;
 	return 0;
+}
+
+static void report_group_acquire(struct pkvm_ptdev_group *group)
+{
+	unsigned int i;
+
+	for (i = 0; i < pkvm_hyp->boot_ptdev_cnt; i++) {
+		const struct pkvm_boot_ptdev_manifest_entry *entry =
+			&pkvm_hyp->boot_ptdev_manifest[i];
+
+		if (entry->group_id == group->id)
+			pkvm_info("group %u device %02x:%02x.%x: managed by VM %d; unbind or use vfio for this VM, otherwise host use may fail.\n",
+				  group->id, entry->bdf >> 8,
+				  (entry->bdf >> 3) & 0x1f, entry->bdf & 7,
+				  group->vm_handle);
+	}
 }
 
 int pkvm_ptdev_group_acquire(struct pkvm_ptdev_group *group, int vm_handle)
@@ -226,31 +247,43 @@ int pkvm_ptdev_group_acquire(struct pkvm_ptdev_group *group, int vm_handle)
 	if (group->vm_handle >= 0)
 		return group->vm_handle == vm_handle ? 0 : -EPERM;
 
-	ret = validate_group_acquire(group);
+	ret = validate_group_acquire(group, vm_handle);
 	if (ret)
 		return ret;
 	/* Reserve the group before protecting all members, including unused ones. */
 	group->vm_handle = vm_handle;
 	/* VFIO still needs BAR access; revoke metadata ranges at publication. */
-	ret = pause_group_dma(group);
-	if (!ret)
+	ret = set_group_dma(group, false);
+	if (!ret) {
+		report_group_acquire(group);
 		return 0;
+	}
 
 	rollback_ret = pkvm_ptdev_group_release(group);
 	return rollback_ret ? rollback_ret : ret;
 }
 
-int pkvm_ptdev_group_check_setup(struct pkvm_ptdev *ptdev)
+int pkvm_ptdev_group_check_setup(struct pkvm_ptdev *ptdev, int domain_vm_handle)
 {
 	struct pkvm_ptdev_group *group = pkvm_ptdev_group_lookup(ptdev->bdf);
 
 	if (!group)
 		return -EPERM;
-	/* Cold boot: finish group setup before the first member is attached. */
-	if (ptdev->vm_handle >= 0 || group->vm_handle >= 0)
+	if (ptdev->vm_handle >= 0 || group->restoring)
 		return -EBUSY;
+	if (group->vm_handle >= 0 && domain_vm_handle >= 0 &&
+	    domain_vm_handle != group->vm_handle)
+		return -EPERM;
+	/* HOST and UNBOUND entries are allowed, but stay paused in an owned group. */
 	/* Entry reuse is checked by the caller; setup does not claim the group. */
 	return 0;
+}
+
+bool pkvm_ptdev_group_owned(u16 bdf)
+{
+	struct pkvm_ptdev_group *group = pkvm_ptdev_group_lookup(bdf);
+
+	return group && group->vm_handle >= 0;
 }
 
 int pkvm_ptdev_groups_release_vm(int vm_handle)

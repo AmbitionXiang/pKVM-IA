@@ -1711,9 +1711,12 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 #endif
 
 #ifdef __PKVM_HYP__
-	ret = pkvm_iommu_p2p_check_binding(domain, PCI_DEVID(bus, devfn));
-	if (ret)
-		goto out_unlock;
+	/* Paused setup is checked again when DMA is enabled at handoff. */
+	if (!pkvm_iommu_setup_dma_blocked(domain, PCI_DEVID(bus, devfn))) {
+		ret = pkvm_iommu_p2p_check_binding(domain, PCI_DEVID(bus, devfn));
+		if (ret)
+			goto out_unlock;
+	}
 	ret = cache_tag_assign_domain(domain, did, &dev, IOMMU_NO_PASID);
 	if (ret)
 		goto out_unlock;
@@ -1731,8 +1734,8 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 	context_set_translation_type(context, translation);
 	context_set_fault_enable(context);
 #ifdef __PKVM_HYP__
-	/* VM domains may already contain guest-private mappings. */
-	if (domain->vm_handle < 0)
+	/* Owned groups must keep even HOST and UNBOUND entries paused. */
+	if (!pkvm_iommu_setup_dma_blocked(domain, PCI_DEVID(bus, devfn)))
 #endif
 		context_set_present(context);
 	if (!ecap_coherent(iommu->ecap))
