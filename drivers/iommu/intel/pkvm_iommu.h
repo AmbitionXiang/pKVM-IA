@@ -240,7 +240,7 @@ bool pkvm_iommu_vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain);
 bool pkvm_iommu_setup_dma_blocked(struct dmar_domain *domain, u16 bdf);
 /* Caller holds ptdev->lock. */
 int pkvm_iommu_check_dev_owner(struct pkvm_ptdev *ptdev, int vm_handle);
-/* Caller holds group and ptdev locks; restore host DMA only after BAR return. */
+/* Caller holds group and ptdev locks; restore HOST/UNBOUND after BAR return. */
 int pkvm_iommu_resume_host_dma(struct pkvm_ptdev *ptdev);
 /* Caller holds group and ptdev locks for pause/resume. */
 int pkvm_iommu_pause_dev_dma(struct pkvm_ptdev *ptdev);

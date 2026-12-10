@@ -204,7 +204,7 @@ int pkvm_ptdev_group_release(struct pkvm_ptdev_group *group)
 		if (ret)
 			return ret;
 	}
-	/* Include host-only members which never acquired an attach reference. */
+	/* Restore HOST/UNBOUND entries, including members which never attached. */
 	ret = set_group_dma(group, true);
 	if (ret)
 		return ret;
