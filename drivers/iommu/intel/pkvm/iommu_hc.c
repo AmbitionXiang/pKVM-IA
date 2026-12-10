@@ -31,6 +31,27 @@ int pkvm_iommu_iec_flush(u64 phys, int index, int mask, bool global)
 	return qi_flush_iec(iommu, index, mask);
 }
 
+/* Caller holds the group and ptdev locks after successful entry teardown. */
+static void release_dma_setup(struct pkvm_ptdev *ptdev,
+			      struct dmar_domain *domain,
+			      struct intel_iommu *iommu, u32 pasid)
+{
+	pkvm_spin_lock(&domain->lock);
+	pkvm_iommu_remove_pending(domain, ptdev->bdf, pasid);
+	if (ptdev->dma_domain == domain && ptdev->iommu == iommu &&
+	    ptdev->pasid == pasid) {
+		ptdev->dma_domain = NULL;
+		ptdev->iommu = NULL;
+		ptdev->pasid = 0;
+		ptdev->ats_qdep = 0;
+		ptdev->group_dma_paused = false;
+		pkvm_put_ptdev(ptdev);
+	}
+	pkvm_spin_unlock(&domain->lock);
+	/* Release the domain reference retained by setup. */
+	pkvm_put_iommu_domain(domain);
+}
+
 static int __pkvm_iommu_clear_ce(struct clear_ce_data *data)
 {
 	struct intel_iommu *iommu = iommu_from_phys(data->phys);
@@ -65,22 +86,8 @@ static int __pkvm_iommu_clear_ce(struct clear_ce_data *data)
 	domain_context_clear_one(&info, data->bus, data->devfn, &domain);
 	ret = READ_ONCE(iommu->invalidation_failed) ? -EIO : 0;
 	/* Retain the setup references if invalidation failed. */
-	if (domain && !ret) {
-		pkvm_spin_lock(&domain->lock);
-		pkvm_iommu_remove_pending(domain, ptdev->bdf, IOMMU_NO_PASID);
-		if (ptdev->dma_domain == domain && ptdev->iommu == iommu &&
-		    ptdev->pasid == IOMMU_NO_PASID) {
-			ptdev->dma_domain = NULL;
-			ptdev->iommu = NULL;
-			ptdev->pasid = 0;
-			ptdev->ats_qdep = 0;
-			ptdev->group_dma_paused = false;
-			pkvm_put_ptdev(ptdev);
-		}
-		pkvm_spin_unlock(&domain->lock);
-		/* Release the domain reference retained by setup. */
-		pkvm_put_iommu_domain(domain);
-	}
+	if (domain && !ret)
+		release_dma_setup(ptdev, domain, iommu, IOMMU_NO_PASID);
 	pkvm_spin_unlock(&ptdev->lock);
 	pkvm_put_ptdev(ptdev);
 
@@ -117,6 +124,20 @@ static int accept_page_donation(struct intel_iommu *iommu, u64 *donation_page_gp
 	}
 	pkvm_spin_unlock(&iommu->lock);
 
+	return 0;
+}
+
+/* Caller holds the group, ptdev and domain locks. */
+static int check_dma_setup(struct pkvm_ptdev *ptdev, struct dmar_domain *domain)
+{
+	int ret;
+
+	ret = pkvm_ptdev_group_check_setup(ptdev, domain->vm_handle);
+	if (ret)
+		return ret;
+	/* Only one DMA entry may be associated with this device. */
+	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS)
+		return -EBUSY;
 	return 0;
 }
 
@@ -178,18 +199,13 @@ static int iommu_set_lm_ce(struct set_lm_ce_data *data)
 		goto put_domain;
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
-	ret = pkvm_ptdev_group_check_setup(ptdev, domain->vm_handle);
+	ret = check_dma_setup(ptdev, domain);
 	if (ret)
 		goto unlock_setup;
-	/* Only one DMA entry may be associated with this device. */
-	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
-		ret = -EBUSY;
-	} else {
-		ret = domain_context_mapping_one(domain, iommu, &info, data->did,
-						 data->bus, data->devfn);
-		if (!ret)
-			pkvm_iommu_add_pending(domain, ptdev, &info, IOMMU_NO_PASID);
-	}
+	ret = domain_context_mapping_one(domain, iommu, &info, data->did,
+					 data->bus, data->devfn);
+	if (!ret)
+		pkvm_iommu_add_pending(domain, ptdev, &info, IOMMU_NO_PASID);
 unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
@@ -391,19 +407,14 @@ static int iommu_pasid_setup_fl(struct pasid_setup_fl_data *data)
 		goto put_domain;
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
-	ret = pkvm_ptdev_group_check_setup(ptdev, domain->vm_handle);
+	ret = check_dma_setup(ptdev, domain);
 	if (ret)
 		goto unlock_setup;
-	/* Only one DMA entry may be associated with this device. */
-	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
-		ret = -EBUSY;
-	} else {
-		ret = intel_pasid_setup_first_level(iommu, domain, &dev,
-						    __pkvm_pa(pgd), data->pasid,
-						    data->did, flags);
-		if (!ret)
-			pkvm_iommu_add_pending(domain, ptdev, &info, data->pasid);
-	}
+	ret = intel_pasid_setup_first_level(iommu, domain, &dev,
+					    __pkvm_pa(pgd), data->pasid,
+					    data->did, flags);
+	if (!ret)
+		pkvm_iommu_add_pending(domain, ptdev, &info, data->pasid);
 unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
@@ -483,18 +494,13 @@ static int iommu_pasid_setup_sl(struct pasid_setup_sl_data *data)
 		goto put_domain;
 	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&domain->lock);
-	ret = pkvm_ptdev_group_check_setup(ptdev, domain->vm_handle);
+	ret = check_dma_setup(ptdev, domain);
 	if (ret)
 		goto unlock_setup;
-	/* Only one DMA entry may be associated with this device. */
-	if (ptdev->dma_domain || domain->pending_count == MAX_PENDING_BDFS) {
-		ret = -EBUSY;
-	} else {
-		ret = intel_pasid_setup_second_level(iommu, domain, &dev,
-						     data->did, data->pasid);
-		if (!ret)
-			pkvm_iommu_add_pending(domain, ptdev, &info, data->pasid);
-	}
+	ret = intel_pasid_setup_second_level(iommu, domain, &dev,
+					     data->did, data->pasid);
+	if (!ret)
+		pkvm_iommu_add_pending(domain, ptdev, &info, data->pasid);
 unlock_setup:
 	pkvm_spin_unlock(&domain->lock);
 	pkvm_spin_unlock(&ptdev->lock);
@@ -560,22 +566,8 @@ static int __pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
 	intel_pasid_tear_down_entry(iommu, &dev, data->pasid, false, &domain);
 	ret = READ_ONCE(iommu->invalidation_failed) ? -EIO : 0;
 	/* Retain the setup references if invalidation failed. */
-	if (domain && !ret) {
-		pkvm_spin_lock(&domain->lock);
-		pkvm_iommu_remove_pending(domain, ptdev->bdf, data->pasid);
-		if (ptdev->dma_domain == domain && ptdev->iommu == iommu &&
-		    ptdev->pasid == data->pasid) {
-			ptdev->dma_domain = NULL;
-			ptdev->iommu = NULL;
-			ptdev->pasid = 0;
-			ptdev->ats_qdep = 0;
-			ptdev->group_dma_paused = false;
-			pkvm_put_ptdev(ptdev);
-		}
-		pkvm_spin_unlock(&domain->lock);
-		/* Release the domain reference retained by setup. */
-		pkvm_put_iommu_domain(domain);
-	}
+	if (domain && !ret)
+		release_dma_setup(ptdev, domain, iommu, data->pasid);
 	pkvm_spin_unlock(&ptdev->lock);
 	pkvm_put_ptdev(ptdev);
 

@@ -11,7 +11,6 @@
 struct pkvm_ptdev_group {
 	/* Immutable after initialization. IDs are local to the boot manifest. */
 	u16 id;
-	u16 nr_members;
 
 	/* Protected by the global group management lock. */
 	int vm_handle;

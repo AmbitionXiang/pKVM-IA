@@ -83,18 +83,9 @@ int pkvm_init_ptdev_groups(void)
 		struct pkvm_ptdev_group *group = &ptdev_groups[i];
 
 		group->id = i;
-		group->nr_members = 0;
 		group->vm_handle = PKVM_PTDEV_GROUP_VM_UNBOUND;
 		group->nr_open_devs = 0;
 		INIT_LIST_HEAD(&group->retained_devs);
-	}
-
-	for (i = 0; i < pkvm_hyp->boot_ptdev_cnt; i++) {
-		const struct pkvm_boot_ptdev_manifest_entry *entry =
-			&pkvm_hyp->boot_ptdev_manifest[i];
-		struct pkvm_ptdev_group *group = &ptdev_groups[entry->group_id];
-
-		group->nr_members++;
 	}
 
 	/* Membership is immutable; lookups need no locks after publication. */
