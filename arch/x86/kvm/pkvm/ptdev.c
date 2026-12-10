@@ -734,11 +734,12 @@ int pkvm_attach_ptdev(u16 bdf, struct pkvm_vm *vm)
 		ret = -EBUSY;
 		goto unlock_vm;
 	}
-	/* Hot-add must withdraw the live contract before changing membership. */
-	ret = pkvm_iommu_unmap_p2p(vm);
+	/* Validate DMA and prepare pending before disturbing the running members. */
+	ret = pkvm_iommu_attach_ptdev_locked(ptdev, vm_handle);
 	if (ret)
 		goto unlock_vm;
-	ret = pkvm_iommu_attach_ptdev_locked(ptdev, vm_handle);
+	/* Hot-add must withdraw the live contract before changing membership. */
+	ret = pkvm_iommu_unmap_p2p(vm);
 	if (ret)
 		goto unlock_vm;
 	ptdev->vm_handle = vm_handle;
