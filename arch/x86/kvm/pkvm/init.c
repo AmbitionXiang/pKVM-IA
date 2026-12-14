@@ -7,6 +7,7 @@
 #include "early_alloc.h"
 #include "fpu.h"
 #include "init.h"
+#include "iommu_map.h"
 #include "lapic.h"
 #include "memory.h"
 #include "mmu.h"
@@ -50,7 +51,7 @@ static int divide_memory_pool(phys_addr_t phys, unsigned long size)
 	if (!pkvm_vmemmap_base)
 		return -ENOMEM;
 
-	return 0;
+	return pkvm_init_hpa_backing();
 }
 
 static int back_vmemmap(phys_addr_t back_pa)
