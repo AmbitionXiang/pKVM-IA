@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/extable.h>
 #include <linux/pci.h>
+#include <linux/slab.h>
 #include <asm/e820/api.h>
 #include <asm/pkvm_image.h>
 #include <asm/setup.h>
@@ -88,6 +89,7 @@ u64 pkvm_total_reserve_pages(void)
 	total += pkvm_hyp_pgtable_pages();
 	total += pkvm_host_pgtable_pages();
 	total += pkvm_vmemmap_pages(PKVM_VMEMMAP_ENTRY_SIZE);
+	total += pkvm_sym(pkvm_hpa_backing_pages)();
 
 	return total;
 }
@@ -1430,24 +1432,221 @@ static int __init pkvm_firmware_rmem_clear(void)
 	return 0;
 }
 
+/* Match the isolation requirements used by pci_device_group(). */
+#define PKVM_BOOT_ACS_FLAGS (PCI_ACS_SV | PCI_ACS_RR | PCI_ACS_CR | PCI_ACS_UF)
+
+struct pkvm_boot_pci_dev {
+	struct pci_dev *pdev;
+	unsigned int parent;
+	u16 group_id;
+	bool isolated;
+};
+
+struct pkvm_boot_alias_data {
+	struct pkvm_boot_pci_dev *devs;
+	unsigned int count;
+	unsigned int dev_index;
+	/* Manifest index + 1; zero means no owner for this requester ID. */
+	u16 *owners;
+	struct pci_dev *last;
+};
+
+static unsigned int __init boot_group_root(struct pkvm_boot_pci_dev *devs,
+					   unsigned int index)
+{
+	while (devs[index].parent != index) {
+		devs[index].parent = devs[devs[index].parent].parent;
+		index = devs[index].parent;
+	}
+	return index;
+}
+
+static void __init boot_group_merge(struct pkvm_boot_pci_dev *devs,
+				    unsigned int a, unsigned int b)
+{
+	a = boot_group_root(devs, a);
+	b = boot_group_root(devs, b);
+	devs[max(a, b)].parent = min(a, b);
+}
+
+static int __init boot_group_find(struct pkvm_boot_alias_data *data,
+				  struct pci_dev *pdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < data->count; i++)
+		if (data->devs[i].pdev == pdev)
+			return i;
+	return -ENODEV;
+}
+
+static int __init boot_group_dma_alias(struct pci_dev *pdev, u16 alias, void *arg)
+{
+	struct pkvm_boot_alias_data *data = arg;
+	int index = boot_group_find(data, pdev);
+
+	if (index < 0)
+		return index;
+	/* Include the real DMA device and any aliasing upstream bridge. */
+	boot_group_merge(data->devs, data->dev_index, index);
+	if (data->owners[alias])
+		boot_group_merge(data->devs, data->dev_index, data->owners[alias] - 1);
+	else
+		data->owners[alias] = data->dev_index + 1;
+	data->last = pdev;
+	return 0;
+}
+
+static bool __init boot_group_acs_path_enabled(struct pkvm_boot_alias_data *data,
+					       struct pci_dev *pdev)
+{
+	int index;
+
+	while (pdev) {
+		index = boot_group_find(data, pdev);
+		if (index < 0 || !data->devs[index].isolated)
+			return false;
+		if (pci_is_root_bus(pdev->bus))
+			return true;
+		pdev = pdev->bus->self;
+	}
+	return false;
+}
+
+/*
+ * Build the connectivity implied by PCI topology, DMA aliases and ACS.
+ * Unlike pci_device_group(), never consult or change dev->iommu_group:
+ * Linux groups may not exist yet, or may reflect pcie_acs_override.
+ */
+static int __init build_boot_ptdev_groups(struct pkvm_hyp *pkvm,
+					  struct pkvm_boot_pci_dev *devs,
+					  unsigned int count)
+{
+	struct pkvm_boot_alias_data data = { .devs = devs, .count = count };
+	unsigned int i, j, root, groups = 0;
+	struct pci_dev *pdev, *other;
+	struct pci_bus *bus;
+	int index, ret = 0;
+
+	data.owners = kcalloc(U16_MAX + 1, sizeof(*data.owners), GFP_KERNEL);
+	if (!data.owners)
+		return -ENOMEM;
+	for (i = 0; i < count; i++) {
+		pdev = devs[i].pdev;
+		devs[i].parent = i;
+		devs[i].group_id = U16_MAX;
+		devs[i].isolated = pci_acs_enabled_no_override(pdev, PKVM_BOOT_ACS_FLAGS);
+		data.owners[pci_dev_id(pdev)] = i + 1;
+	}
+
+	for (i = 0; i < count; i++) {
+		pdev = devs[i].pdev;
+		data.dev_index = i;
+		data.last = NULL;
+		ret = pci_for_each_dma_alias(pdev, boot_group_dma_alias, &data);
+		if (ret)
+			goto out;
+		if (!data.last) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		/* Walk above the minimum isolation boundary imposed by aliases. */
+		for (bus = data.last->bus; !pci_is_root_bus(bus); bus = bus->parent) {
+			if (!bus->self)
+				continue;
+			if (boot_group_acs_path_enabled(&data, bus->self))
+				break;
+			index = boot_group_find(&data, bus->self);
+			if (index < 0) {
+				ret = index;
+				goto out;
+			}
+			boot_group_merge(devs, i, index);
+		}
+
+		for (j = 0; j < i; j++) {
+			other = devs[j].pdev;
+			if (pdev->bus != other->bus)
+				continue;
+			if (pci_devs_are_dma_aliases(pdev, other) ||
+			    ((pdev->multifunction || other->multifunction) &&
+			     PCI_SLOT(pdev->devfn) == PCI_SLOT(other->devfn) &&
+			     !devs[i].isolated && !devs[j].isolated))
+				boot_group_merge(devs, i, j);
+		}
+	}
+
+	for (i = 0; i < count; i++) {
+		root = boot_group_root(devs, i);
+		if (devs[root].group_id == U16_MAX)
+			devs[root].group_id = groups++;
+		pkvm->boot_ptdev_manifest[i].group_id = devs[root].group_id;
+	}
+	pkvm->boot_ptdev_group_cnt = groups;
+out:
+	kfree(data.owners);
+	return ret;
+}
+
+static void __init print_boot_ptdev_manifest(struct pkvm_hyp *pkvm,
+					     struct pkvm_boot_pci_dev *devs)
+{
+	unsigned int i, bar;
+
+	pr_info("boot manifest: devices=%u groups=%u (ACS override ignored)\n",
+		pkvm->boot_ptdev_cnt, pkvm->boot_ptdev_group_cnt);
+	for (i = 0; i < pkvm->boot_ptdev_cnt; i++) {
+		const struct pkvm_boot_ptdev_manifest_entry *entry =
+			&pkvm->boot_ptdev_manifest[i];
+
+		pr_info("boot manifest: group=%u device=%s flags=0x%x\n",
+			entry->group_id, pci_name(devs[i].pdev), entry->flags);
+		for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
+			if (!entry->bars[bar].size)
+				continue;
+			pr_info("boot manifest: group=%u device=%s BAR%u hpa=0x%llx size=0x%llx\n",
+				entry->group_id, pci_name(devs[i].pdev), bar,
+				entry->bars[bar].base, entry->bars[bar].size);
+		}
+	}
+}
+
 static int __init build_boot_ptdev_manifest(struct pkvm_hyp *pkvm)
 {
 	struct pci_dev *pdev = NULL;
 	struct dmar_drhd_unit *drhd;
-	int cnt = 0;
+	struct pkvm_boot_pci_dev *devs;
+	int cnt = 0, ret, i;
 
 	memset(pkvm->boot_ptdev_manifest, 0, sizeof(pkvm->boot_ptdev_manifest));
 	pkvm->boot_ptdev_cnt = 0;
+	pkvm->boot_ptdev_group_cnt = 0;
 
+	devs = kcalloc(PKVM_MAX_BOOT_PTDEV_NUM, sizeof(*devs), GFP_KERNEL);
+	if (!devs)
+		return -ENOMEM;
+
+	/* Keep the topology stable throughout enumeration and grouping. */
+	pci_lock_rescan_remove();
 	for_each_pci_dev(pdev) {
 		struct pkvm_boot_ptdev_manifest_entry *entry;
 		int bar;
 
+		/* The hyp ptdev lookup and DMA entry APIs currently use a u16 BDF. */
+		if (pci_domain_nr(pdev->bus)) {
+			pr_err("boot manifest: unsupported PCI segment for %s\n",
+			       pci_name(pdev));
+			ret = -EOPNOTSUPP;
+			goto put_current;
+		}
 		if (cnt == PKVM_MAX_BOOT_PTDEV_NUM) {
-			pr_err("pkvm: too many boot ptdevs to be tracked\n");
-			return -EINVAL;
+			pr_err("too many boot ptdevs to be tracked\n");
+			ret = -E2BIG;
+			goto put_current;
 		}
 
+		devs[cnt].pdev = pci_dev_get(pdev);
 		entry = &pkvm->boot_ptdev_manifest[cnt++];
 		entry->bdf = pci_dev_id(pdev);
 		entry->flags = 0;
@@ -1466,8 +1665,23 @@ static int __init build_boot_ptdev_manifest(struct pkvm_hyp *pkvm)
 		}
 	}
 
+	ret = build_boot_ptdev_groups(pkvm, devs, cnt);
+	if (ret) {
+		pr_err("boot manifest: isolation grouping failed: %d\n", ret);
+		goto out;
+	}
 	pkvm->boot_ptdev_cnt = cnt;
-	return 0;
+	print_boot_ptdev_manifest(pkvm, devs);
+	goto out;
+
+put_current:
+	pci_dev_put(pdev);
+out:
+	for (i = 0; i < cnt; i++)
+		pci_dev_put(devs[i].pdev);
+	pci_unlock_rescan_remove();
+	kfree(devs);
+	return ret;
 }
 
 int __init vmx_pkvm_init(void)

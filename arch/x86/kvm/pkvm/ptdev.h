@@ -61,11 +61,13 @@ struct pkvm_ptdev {
 
 	pkvm_spinlock_t lock;
 
-	/* One guest DMA entry per device; protected by lock until clear/teardown. */
+	/* One DMA entry per device; protected by lock until clear/teardown. */
 	struct intel_iommu *iommu;
 	struct dmar_domain *dma_domain;
 	u32 pasid;
 	u8 ats_qdep;
+	/* This entry is paused by group management; protected by lock. */
+	bool group_dma_paused;
 
 	int vm_handle;
 	bool guest_contract_published;
@@ -82,11 +84,15 @@ struct pkvm_ptdev {
 	bool mmio_metadata_valid;
 	struct kvm_ptdev_mmio_metadata mmio_metadata;
 	struct list_head vm_node;
+	/* Group-owned reference until BAR return; protected by the group lock. */
+	struct list_head group_node;
 };
 
 struct pkvm_ptdev *pkvm_get_ptdev(u16 bdf);
 int pkvm_get_or_create_ptdev(u16 bdf, struct pkvm_ptdev **ptdev);
 void pkvm_put_ptdev(struct pkvm_ptdev *ptdev);
+/* Group release only; caller holds the group and ptdev locks. */
+int pkvm_restore_ptdev_mmio_ranges_locked(struct pkvm_ptdev *ptdev);
 int pkvm_detach_ptdev(struct pkvm_ptdev *ptdev, struct pkvm_vm *vm);
 int pkvm_attach_ptdev(u16 bdf, struct pkvm_vm *vm);
 int pkvm_remove_ptdev(u16 bdf, struct pkvm_vm *vm);

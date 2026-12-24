@@ -3561,27 +3561,15 @@ static bool pci_acs_flags_enabled(struct pci_dev *pdev, u16 acs_flags)
 	return (ctrl & acs_flags) == acs_flags;
 }
 
-/**
- * pci_acs_enabled - test ACS against required flags for a given device
- * @pdev: device to test
- * @acs_flags: required PCI ACS flags
- *
- * Return true if the device supports the provided flags.  Automatically
- * filters out flags that are not implemented on multifunction devices.
- *
- * Note that this interface checks the effective ACS capabilities of the
- * device rather than the actual capabilities.  For instance, most single
- * function endpoints are not required to support ACS because they have no
- * opportunity for peer-to-peer access.  We therefore return 'true'
- * regardless of whether the device exposes an ACS capability.  This makes
- * it much easier for callers of this function to ignore the actual type
- * or topology of the device when testing ACS support.
- */
-bool pci_acs_enabled(struct pci_dev *pdev, u16 acs_flags)
+static bool __pci_acs_enabled(struct pci_dev *pdev, u16 acs_flags,
+			      bool allow_override)
 {
 	int ret;
 
-	ret = pci_dev_specific_acs_enabled(pdev, acs_flags);
+	if (allow_override)
+		ret = pci_dev_specific_acs_enabled(pdev, acs_flags);
+	else
+		ret = pci_dev_specific_acs_enabled_no_override(pdev, acs_flags);
 	if (ret >= 0)
 		return ret > 0;
 
@@ -3639,6 +3627,41 @@ bool pci_acs_enabled(struct pci_dev *pdev, u16 acs_flags)
 	 * to single function devices with the exception of downstream ports.
 	 */
 	return true;
+}
+
+/**
+ * pci_acs_enabled - test ACS against required flags for a given device
+ * @pdev: device to test
+ * @acs_flags: required PCI ACS flags
+ *
+ * Return true if the device supports the provided flags.  Automatically
+ * filters out flags that are not implemented on multifunction devices.
+ *
+ * Note that this interface checks the effective ACS capabilities of the
+ * device rather than the actual capabilities.  For instance, most single
+ * function endpoints are not required to support ACS because they have no
+ * opportunity for peer-to-peer access.  We therefore return 'true'
+ * regardless of whether the device exposes an ACS capability.  This makes
+ * it much easier for callers of this function to ignore the actual type
+ * or topology of the device when testing ACS support.
+ */
+bool pci_acs_enabled(struct pci_dev *pdev, u16 acs_flags)
+{
+	return __pci_acs_enabled(pdev, acs_flags, true);
+}
+
+/**
+ * pci_acs_enabled_no_override - test isolation without software ACS overrides
+ * @pdev: device to test
+ * @acs_flags: required PCI ACS flags
+ *
+ * Preserve hardware isolation quirks and standard ACS checks, but do not
+ * accept pcie_acs_override as evidence of isolation. This is a snapshot of
+ * the current configuration; it does not prevent later configuration changes.
+ */
+bool pci_acs_enabled_no_override(struct pci_dev *pdev, u16 acs_flags)
+{
+	return __pci_acs_enabled(pdev, acs_flags, false);
 }
 
 /**

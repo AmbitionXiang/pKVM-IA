@@ -32,6 +32,7 @@ struct dmar_domain;
 struct device_domain_info;
 struct pkvm_ptdev;
 struct pkvm_vm;
+struct range;
 struct irte;
 
 #ifdef CONFIG_PKVM_INTEL
@@ -192,6 +193,10 @@ int pkvm_domain_range_empty(struct dmar_domain *domain, unsigned long pfn,
 			    unsigned long pages);
 int pkvm_domain_map_peer(struct dmar_domain *domain, unsigned long iov_pfn,
 			 unsigned long phys_pfn, unsigned long pages);
+int pkvm_domain_unmap_mmio(struct dmar_domain *domain,
+			   const struct range *ranges, unsigned int nr_ranges);
+int pkvm_iommu_revoke_host_mmio(const struct range *ranges, unsigned int nr_ranges);
+int pkvm_iommu_invalidation_error(void);
 
 bool overlaps_iommu_mmio(unsigned long phys, unsigned long size);
 bool is_dev_in_satc(u16 bdf);
@@ -227,14 +232,21 @@ int pkvm_iommu_domain_map(struct domain_map_data *in, struct domain_map_data *ou
 int pkvm_iommu_domain_unmap(u64 pgd_gpa, u64 start_pfn, u64 last_pfn);
 int pkvm_iommu_modify_irte(struct modify_irte_data *data);
 
-/* Caller holds ptdev->lock. */
+/* Caller holds group and ptdev locks; prepares pending without enabling DMA. */
 int pkvm_iommu_attach_ptdev_locked(struct pkvm_ptdev *ptdev, int vm_handle);
 bool pkvm_iommu_vm_domains_ready(int vm_handle);
 bool pkvm_iommu_vm_dma_ready(int vm_handle, struct dmar_domain *mapping_domain);
-/* Caller holds ptdev->lock for pause/resume. */
+/* Caller holds group and domain locks during entry installation. */
+bool pkvm_iommu_setup_dma_blocked(struct dmar_domain *domain, u16 bdf);
+/* Caller holds ptdev->lock. */
+int pkvm_iommu_check_dev_owner(struct pkvm_ptdev *ptdev, int vm_handle);
+/* Caller holds group and ptdev locks; restore HOST/UNBOUND after BAR return. */
+int pkvm_iommu_resume_host_dma(struct pkvm_ptdev *ptdev);
+/* Caller holds group and ptdev locks for pause/resume. */
 int pkvm_iommu_pause_dev_dma(struct pkvm_ptdev *ptdev);
 /* Caller holds domain->lock, but not the host MMU lock. */
 int pkvm_iommu_pause_pending_dma(struct dmar_domain *domain, int vm_handle);
+int pkvm_iommu_pause_vm_pending_dma(int vm_handle);
 int pkvm_iommu_resume_dev_dma(struct pkvm_ptdev *ptdev, int vm_handle);
 void pkvm_iommu_add_pending(struct dmar_domain *domain,
 			    struct pkvm_ptdev *ptdev,

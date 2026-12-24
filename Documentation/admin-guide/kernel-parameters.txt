@@ -5078,6 +5078,15 @@
 				to disable PCIe TLP Processing Hints support
 				system-wide.
 
+	pcie_acs_override= [PCIE,EARLY]
+			Override missing PCIe ACS support. This changes software
+			IOMMU grouping without providing hardware isolation.
+			Format: comma-separated list of:
+			downstream: Root Ports and Downstream Ports
+			multifunction: multifunction endpoints and Upstream Ports
+			id:vvvv:dddd: devices matching vendor/device IDs in hex
+			Up to 16 ID overrides are supported. Disabled by default.
+
 	pcie_aspm=	[PCIE] Forcibly enable or ignore PCIe Active State Power
 			Management.
 		off	Don't touch ASPM configuration at all.  Leave any

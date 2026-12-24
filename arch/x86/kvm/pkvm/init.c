@@ -7,10 +7,12 @@
 #include "early_alloc.h"
 #include "fpu.h"
 #include "init.h"
+#include "iommu_map.h"
 #include "lapic.h"
 #include "memory.h"
 #include "mmu.h"
 #include "pkvm.h"
+#include "ptdev_group.h"
 #include "trace.h"
 
 /*
@@ -49,7 +51,7 @@ static int divide_memory_pool(phys_addr_t phys, unsigned long size)
 	if (!pkvm_vmemmap_base)
 		return -ENOMEM;
 
-	return 0;
+	return pkvm_init_hpa_backing();
 }
 
 static int back_vmemmap(phys_addr_t back_pa)
@@ -247,6 +249,12 @@ static int initialize_global(struct pkvm_mem_info infos[], int nr_infos)
 	 * guest VMs.
 	 */
 	kvm_init_xstate_sizes();
+
+#ifdef CONFIG_PKVM_INTEL
+	ret = pkvm_init_ptdev_groups();
+	if (ret)
+		return ret;
+#endif
 
 	if (hyp_iommu_init) {
 		ret = hyp_iommu_init();

@@ -3,9 +3,11 @@
 
 #include <linux/hashtable.h>
 #include <linux/pci_regs.h>
+#include <linux/range.h>
 #include <asm/pkvm_spinlock.h>
 #include "pkvm.h"
 #include "ptdev.h"
+#include "ptdev_group.h"
 #include "debug.h"
 #include "memory.h"
 #include "mmu.h"
@@ -58,6 +60,7 @@ static struct pkvm_ptdev *__pkvm_alloc_ptdev_locked(u16 bdf)
 		       sizeof(ptdev->touched_mmio_ranges));
 		memset(&ptdev->mmio_metadata, 0, sizeof(ptdev->mmio_metadata));
 		INIT_LIST_HEAD(&ptdev->vm_node);
+		INIT_LIST_HEAD(&ptdev->group_node);
 		atomic_set(&ptdev->refcount, 1);
 		pkvm_spin_lock_init(&ptdev->lock);
 		hash_add(ptdev_hasht, &ptdev->hnode, bdf);
@@ -456,13 +459,18 @@ static int pkvm_restore_ptdev_bars_locked(struct pkvm_vm *vm,
 static int pkvm_withdraw_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 						     struct pkvm_ptdev *ptdev);
 
-/* A successful detach drops the reference retained by attach. */
+/* Detach drops the attach reference; group release drops the group reference. */
 int pkvm_detach_ptdev(struct pkvm_ptdev *ptdev, struct pkvm_vm *vm)
 {
+	struct pkvm_ptdev_group *group;
 	int ret;
 
+	pkvm_ptdev_groups_lock();
+	group = pkvm_ptdev_group_lookup(ptdev->bdf);
 	pkvm_spin_lock(&ptdev->lock);
-	if (ptdev->vm_handle != vm->kvm.arch.pkvm.handle) {
+	if (!group || !group->nr_open_devs ||
+	    group->vm_handle != vm->kvm.arch.pkvm.handle ||
+	    ptdev->vm_handle != vm->kvm.arch.pkvm.handle) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
@@ -481,6 +489,17 @@ int pkvm_detach_ptdev(struct pkvm_ptdev *ptdev, struct pkvm_vm *vm)
 			 ptdev->bdf, ret);
 		goto out_busy;
 	}
+
+	/* Return retained BAR ranges only after the last member is withdrawn. */
+	if (group->nr_open_devs == 1) {
+		/* Release takes member locks; keep only the outer group lock here. */
+		pkvm_spin_unlock(&ptdev->lock);
+		ret = pkvm_ptdev_group_release(group);
+		pkvm_spin_lock(&ptdev->lock);
+		if (ret)
+			goto out_busy;
+	}
+	group->nr_open_devs--;
 
 	pkvm_spin_lock(&vm->lock);
 	/* The rebuilt contract excludes this paused device; synchronize readers. */
@@ -503,6 +522,7 @@ out_busy:
 	pkvm_spin_unlock(&vm->lock);
 out_unlock:
 	pkvm_spin_unlock(&ptdev->lock);
+	pkvm_ptdev_groups_unlock();
 	if (!ret)
 		pkvm_put_ptdev(ptdev);
 	return ret;
@@ -517,11 +537,15 @@ static u64 pkvm_host_ept_mmio_prot(void)
 	       host_ept->pgt_ops->calc_pte_memtype(true);
 }
 
-static int pkvm_restore_ptdev_mmio_ranges_locked(struct pkvm_ptdev *ptdev)
+/* Called with the group and ptdev locks held. */
+int pkvm_restore_ptdev_mmio_ranges_locked(struct pkvm_ptdev *ptdev)
 {
 	u64 prot = pkvm_host_ept_mmio_prot();
 	u16 idx;
 	int ret;
+
+	if (!ptdev->touched_mmio_range_count)
+		return 0;
 
 	for (idx = 0; idx < ptdev->touched_mmio_range_count; idx++)
 		ptdev->touched_mmio_ranges[idx].progress =
@@ -548,6 +572,7 @@ static int pkvm_restore_ptdev_mmio_ranges_locked(struct pkvm_ptdev *ptdev)
 			PKVM_PTDEV_BAR_HOST_VISIBLE;
 	}
 	pkvm_ptdev_clear_touched_mmio_ranges_locked(ptdev);
+	ptdev->owner = PKVM_PTDEV_OWNER_HOST;
 	return 0;
 }
 
@@ -572,18 +597,17 @@ static int pkvm_record_ptdev_mmio_range_locked(struct pkvm_ptdev *ptdev,
 
 static int pkvm_revoke_ptdev_bars_locked(struct pkvm_ptdev *ptdev)
 {
+	struct pkvm_ptdev_group *group = pkvm_ptdev_group_lookup(ptdev->bdf);
 	u16 idx;
-	int ret, restore_ret;
+	int ret;
 
-	/* A failed rollback must be completed before retrying publication. */
-	if (ptdev->assignment_state == PKVM_PTDEV_RESTORING) {
-		ret = pkvm_restore_ptdev_mmio_ranges_locked(ptdev);
-		if (ret)
-			return ret;
-		ptdev->owner = PKVM_PTDEV_OWNER_HOST;
-	}
-	if (ptdev->owner == PKVM_PTDEV_OWNER_HYP)
+	if (!group || group->vm_handle != ptdev->vm_handle || group->restoring)
+		return -EPERM;
+	if (ptdev->owner == PKVM_PTDEV_OWNER_HYP) {
+		/* Metadata validation checked the retained physical ranges. */
+		ptdev->assignment_state = PKVM_PTDEV_HOST_REVOKED;
 		return 0;
+	}
 	if (!ptdev->mmio_metadata_valid)
 		return -EAGAIN;
 
@@ -597,29 +621,25 @@ static int pkvm_revoke_ptdev_bars_locked(struct pkvm_ptdev *ptdev)
 			&ptdev->mmio_metadata.ranges[idx];
 		u64 hpa;
 
-		if (range->kind != KVM_PROTECTED_VM_PTDEV_MMIO_KIND_DIRECT_BAR) {
-			ret = -EINVAL;
-			goto err_restore;
-		}
+		if (range->kind != KVM_PROTECTED_VM_PTDEV_MMIO_KIND_DIRECT_BAR)
+			return -EINVAL;
 
 		ret = pkvm_ptdev_range_hpa_locked(ptdev, range, &hpa);
 		if (ret)
-			goto err_restore;
-		if (ptdev->touched_mmio_range_count >=
-		    ARRAY_SIZE(ptdev->touched_mmio_ranges)) {
-			ret = -E2BIG;
-			goto err_restore;
-		}
+			return ret;
 
+		/* Record before revocation; an identical retry reuses the records. */
+		if (idx >= ptdev->touched_mmio_range_count) {
+			ret = pkvm_record_ptdev_mmio_range_locked(ptdev, range->bar_index,
+								  hpa, range->size);
+			if (ret)
+				return ret;
+		}
 		ret = pkvm_host_ept_annotate_mmio_owner(hpa, range->size,
 							PKVM_ID_PTDEV_MMIO);
+		/* Even partial revocation stays protected until group release. */
 		if (ret)
-			goto err_restore;
-
-		ret = pkvm_record_ptdev_mmio_range_locked(ptdev, range->bar_index,
-							  hpa, range->size);
-		if (ret)
-			goto err_restore;
+			return ret;
 
 		pkvm_dbg("pkvm: ptdev MMIO range revoked bdf=0x%x bar=%u hpa=0x%llx size=0x%llx guest_gpa=0x%llx offset=0x%llx\n",
 			 ptdev->bdf, range->bar_index, hpa, range->size,
@@ -629,18 +649,6 @@ static int pkvm_revoke_ptdev_bars_locked(struct pkvm_ptdev *ptdev)
 	ptdev->owner = PKVM_PTDEV_OWNER_HYP;
 	ptdev->assignment_state = PKVM_PTDEV_HOST_REVOKED;
 	return 0;
-
-err_restore:
-	ptdev->assignment_state = PKVM_PTDEV_RESTORING;
-	restore_ret = pkvm_restore_ptdev_mmio_ranges_locked(ptdev);
-	if (restore_ret) {
-		pkvm_err("pkvm: BAR revoke rollback failed bdf=0x%x ret=%d\n",
-			 ptdev->bdf, restore_ret);
-		return restore_ret;
-	}
-	ptdev->owner = PKVM_PTDEV_OWNER_HOST;
-	ptdev->assignment_state = PKVM_PTDEV_DETACHED;
-	return ret;
 }
 
 static int pkvm_restore_ptdev_bars_locked(struct pkvm_vm *vm,
@@ -685,11 +693,7 @@ static int pkvm_restore_ptdev_bars_locked(struct pkvm_vm *vm,
 	}
 	ptdev->guest_mmio_unmap_pending = false;
 
-	ret = pkvm_restore_ptdev_mmio_ranges_locked(ptdev);
-	if (ret)
-		return ret;
-
-	ptdev->owner = PKVM_PTDEV_OWNER_HOST;
+	/* Group release returns these ranges after all members are withdrawn. */
 	/* Remain excluded from binding authorization until unlink/rollback ends. */
 	return 0;
 }
@@ -697,18 +701,21 @@ static int pkvm_restore_ptdev_bars_locked(struct pkvm_vm *vm,
 int pkvm_attach_ptdev(u16 bdf, struct pkvm_vm *vm)
 {
 	struct pkvm_ptdev *ptdev;
+	struct pkvm_ptdev_group *group;
+	int rollback_ret;
 	int vm_handle;
 	int ret;
 
+	pkvm_ptdev_groups_lock();
+	group = pkvm_ptdev_group_lookup(bdf);
 	ret = pkvm_get_or_create_ptdev(bdf, &ptdev);
 	if (ret == -EPERM)
 		pkvm_err("%s: reject bdf 0x%x outside boot manifest\n",
 			 __func__, bdf);
 	if (ret)
-		return ret;
+		goto unlock_groups;
 
-	pkvm_spin_lock(&ptdev->lock);
-
+	/* The group lock serializes VM ownership while member locks are acquired. */
 	vm_handle = vm->kvm.arch.pkvm.handle;
 	if (ptdev->vm_handle != PKVM_PTDEV_VM_UNBOUND) {
 		pkvm_err("%s: ptdev with bdf 0x%x is already attached\n",
@@ -717,30 +724,52 @@ int pkvm_attach_ptdev(u16 bdf, struct pkvm_vm *vm)
 		goto out_put;
 	}
 
+	ret = pkvm_ptdev_group_acquire(group, vm_handle);
+	if (ret)
+		goto out_put;
+
+	pkvm_spin_lock(&ptdev->lock);
 	pkvm_spin_lock(&vm->lock);
 	if (vm->mmio_metadata_busy) {
 		ret = -EBUSY;
 		goto unlock_vm;
 	}
-	/* Hot-add must withdraw the live contract before changing membership. */
-	ret = pkvm_iommu_unmap_p2p(vm);
+	/* Validate DMA and prepare pending before disturbing the running members. */
+	ret = pkvm_iommu_attach_ptdev_locked(ptdev, vm_handle);
 	if (ret)
 		goto unlock_vm;
-	ret = pkvm_iommu_attach_ptdev_locked(ptdev, vm_handle);
+	/* Hot-add must withdraw the live contract before changing membership. */
+	ret = pkvm_iommu_unmap_p2p(vm);
 	if (ret)
 		goto unlock_vm;
 	ptdev->vm_handle = vm_handle;
 	ptdev->assignment_state = PKVM_PTDEV_ATTACHING;
 	list_add_tail(&ptdev->vm_node, &vm->ptdev_head);
+	/* Reattach reuses the reference retained until the group returns BARs. */
+	if (list_empty(&ptdev->group_node)) {
+		atomic_inc(&ptdev->refcount);
+		list_add_tail(&ptdev->group_node, &group->retained_devs);
+	}
+	/* The outer lock also covers the in-progress attach reservation. */
+	group->nr_open_devs++;
 	pkvm_spin_unlock(&vm->lock);
 	pkvm_spin_unlock(&ptdev->lock);
+	pkvm_ptdev_groups_unlock();
 	return 0;
 
 unlock_vm:
 	pkvm_spin_unlock(&vm->lock);
-out_put:
 	pkvm_spin_unlock(&ptdev->lock);
+	/* A failed later attach must preserve the first member's protection. */
+	if (!group->nr_open_devs) {
+		rollback_ret = pkvm_ptdev_group_release(group);
+		if (rollback_ret)
+			ret = rollback_ret;
+	}
+out_put:
 	pkvm_put_ptdev(ptdev);
+unlock_groups:
+	pkvm_ptdev_groups_unlock();
 	return ret;
 }
 
@@ -837,6 +866,40 @@ int pkvm_vm_destroy_ptdevs(struct pkvm_vm *vm)
 		pkvm_spin_lock(&vm->lock);
 	}
 	pkvm_spin_unlock(&vm->lock);
+	return pkvm_ptdev_groups_release_vm(vm->kvm.arch.pkvm.handle);
+}
+
+/* Metadata has passed BAR bounds and overlap checks; ignore guest placement. */
+static int pkvm_validate_retained_mmio_ranges_locked(struct pkvm_ptdev *ptdev,
+						     const struct kvm_ptdev_mmio_metadata *metadata)
+{
+	u16 i, j;
+	int ret;
+
+	if (metadata->nr_ranges != ptdev->touched_mmio_range_count)
+		return -EPERM;
+
+	for (i = 0; i < metadata->nr_ranges; i++) {
+		const struct kvm_protected_vm_ptdev_mmio_range *range =
+			&metadata->ranges[i];
+		u64 hpa;
+
+		ret = pkvm_ptdev_range_hpa_locked(ptdev, range, &hpa);
+		if (ret)
+			return ret;
+
+		for (j = 0; j < ptdev->touched_mmio_range_count; j++) {
+			const struct pkvm_ptdev_mmio_range_state *saved =
+				&ptdev->touched_mmio_ranges[j];
+
+			if (range->bar_index == saved->bar_index &&
+			    hpa == saved->hpa && range->size == saved->size)
+				break;
+		}
+		if (j == ptdev->touched_mmio_range_count)
+			return -EPERM;
+	}
+
 	return 0;
 }
 
@@ -879,14 +942,38 @@ static int pkvm_validate_ptdev_mmio_metadata_locked(
 		}
 	}
 
+	if (ptdev->owner == PKVM_PTDEV_OWNER_HYP)
+		return pkvm_validate_retained_mmio_ranges_locked(ptdev, metadata);
+
 	return 0;
+}
+
+static int pkvm_rollback_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
+						    struct pkvm_ptdev *ptdev, int error)
+{
+	int ret;
+
+	pkvm_err("pkvm: MMIO contract rejected vm=%d bdf=0x%x ranges=%u ret=%d\n",
+		 vm->kvm.arch.pkvm.handle, ptdev->bdf,
+		 ptdev->mmio_metadata.nr_ranges, error);
+	/* Withdraw partial maps, then rebuild only the surviving devices. */
+	ret = pkvm_restore_ptdev_bars_locked(vm, ptdev);
+	if (ret) {
+		pkvm_err("pkvm: MMIO publish rollback failed bdf=0x%x ret=%d\n",
+			 ptdev->bdf, ret);
+		return ret;
+	}
+	/* Group protection remains held while this device retries publication. */
+	ptdev->assignment_state = PKVM_PTDEV_ATTACHING;
+	return error;
 }
 
 static int pkvm_publish_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 						   struct pkvm_ptdev *ptdev)
 {
+	struct range ranges[KVM_PROTECTED_VM_PTDEV_MMIO_MAX_RANGES];
 	u16 idx;
-	int ret, restore_ret;
+	int ret;
 
 	if (!ptdev->mmio_metadata_valid)
 		return 0;
@@ -895,10 +982,24 @@ static int pkvm_publish_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 
 	ret = pkvm_revoke_ptdev_bars_locked(ptdev);
 	if (ret)
-		return ret;
+		goto rollback;
 
-	if (!pkvm_ptdev_allows_guest_bar_mapping_locked(ptdev))
-		return -EAGAIN;
+	for (idx = 0; idx < ptdev->touched_mmio_range_count; idx++) {
+		const struct pkvm_ptdev_mmio_range_state *range =
+			&ptdev->touched_mmio_ranges[idx];
+
+		ranges[idx].start = range->hpa;
+		ranges[idx].end = range->hpa + range->size - 1;
+	}
+	/* Recheck host DMA revocation even when retained EPT protection is reused. */
+	ret = pkvm_iommu_revoke_host_mmio(ranges, ptdev->touched_mmio_range_count);
+	if (ret)
+		goto rollback;
+
+	if (!pkvm_ptdev_allows_guest_bar_mapping_locked(ptdev)) {
+		ret = -EAGAIN;
+		goto rollback;
+	}
 
 	ret = pkvm_add_vm_mmio_allowlist(vm, ptdev);
 	if (!ret) {
@@ -909,19 +1010,8 @@ static int pkvm_publish_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 	if (!ret)
 		ret = pkvm_iommu_resume_dev_dma(ptdev,
 						vm->kvm.arch.pkvm.handle);
-	if (ret) {
-		pkvm_err("pkvm: MMIO contract rejected vm=%d bdf=0x%x ranges=%u ret=%d\n",
-			 vm->kvm.arch.pkvm.handle, ptdev->bdf,
-			 ptdev->mmio_metadata.nr_ranges, ret);
-		/* Withdraw partial maps, then rebuild only the surviving devices. */
-		restore_ret = pkvm_restore_ptdev_bars_locked(vm, ptdev);
-		if (restore_ret) {
-			pkvm_err("pkvm: MMIO publish rollback failed bdf=0x%x ret=%d\n",
-				 ptdev->bdf, restore_ret);
-			return restore_ret;
-		}
-		return ret;
-	}
+	if (ret)
+		goto rollback;
 	for (idx = 0; idx < ptdev->touched_mmio_range_count; idx++) {
 		struct pkvm_ptdev_mmio_range_state *range =
 			&ptdev->touched_mmio_ranges[idx];
@@ -933,6 +1023,8 @@ static int pkvm_publish_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
 	ptdev->guest_contract_published = true;
 	ptdev->assignment_state = PKVM_PTDEV_GUEST_ASSIGNED;
 	return 0;
+rollback:
+	return pkvm_rollback_ptdev_mmio_contract_locked(vm, ptdev, ret);
 }
 
 static int pkvm_withdraw_ptdev_mmio_contract_locked(struct pkvm_vm *vm,
@@ -955,9 +1047,7 @@ int pkvm_set_ptdev_mmio_metadata(struct pkvm_vm *vm,
 	int ret = 0;
 	bool busy = false;
 
-	if (!metadata || !metadata->nr_ranges ||
-	    metadata->nr_ranges > KVM_PROTECTED_VM_PTDEV_MMIO_MAX_RANGES ||
-	    metadata->segment || metadata->flags || metadata->generation != 1)
+	if (!metadata || metadata->segment)
 		return -EINVAL;
 
 	ptdev = pkvm_get_ptdev(metadata->bdf);
@@ -966,6 +1056,7 @@ int pkvm_set_ptdev_mmio_metadata(struct pkvm_vm *vm,
 
 	vm_handle = vm->kvm.arch.pkvm.handle;
 
+	pkvm_ptdev_groups_lock();
 	pkvm_spin_lock(&ptdev->lock);
 	if (ptdev->vm_handle != vm_handle) {
 		ret = -ENODEV;
@@ -988,14 +1079,23 @@ int pkvm_set_ptdev_mmio_metadata(struct pkvm_vm *vm,
 		goto out;
 	}
 
+	/* Recover the existing P2P map on malformed metadata for this attachment. */
+	if (!metadata->nr_ranges ||
+	    metadata->nr_ranges > KVM_PROTECTED_VM_PTDEV_MMIO_MAX_RANGES ||
+	    metadata->flags || metadata->generation != 1) {
+		ret = -EINVAL;
+		goto rollback;
+	}
+
 	if (!ptdev->mmio_metadata_valid) {
 		ret = pkvm_validate_ptdev_mmio_metadata_locked(ptdev, metadata);
 		if (ret)
-			goto out;
+			goto rollback;
 		ptdev->mmio_metadata = *metadata;
 		ptdev->mmio_metadata_valid = true;
 		ret = pkvm_publish_ptdev_mmio_contract_locked(vm, ptdev);
-		if (ret == -EAGAIN && !vm->kvm.arch.pkvm.finalized) {
+		if (ret == -EAGAIN && !vm->kvm.arch.pkvm.finalized &&
+		    ptdev->assignment_state == PKVM_PTDEV_ATTACHING) {
 			ret = 0;
 		} else if (ret && !ptdev->touched_mmio_range_count) {
 			ptdev->mmio_metadata_valid = false;
@@ -1005,14 +1105,22 @@ int pkvm_set_ptdev_mmio_metadata(struct pkvm_vm *vm,
 		goto out;
 	}
 
-	ret = pkvm_ptdev_mmio_metadata_equal(&ptdev->mmio_metadata, metadata) ?
-	      pkvm_publish_ptdev_mmio_contract_locked(vm, ptdev) : -EBUSY;
-	if (ret == -EAGAIN && !vm->kvm.arch.pkvm.finalized) {
+	if (!pkvm_ptdev_mmio_metadata_equal(&ptdev->mmio_metadata, metadata)) {
+		ret = -EBUSY;
+		goto rollback;
+	}
+	ret = pkvm_publish_ptdev_mmio_contract_locked(vm, ptdev);
+	if (ret == -EAGAIN && !vm->kvm.arch.pkvm.finalized &&
+	    ptdev->assignment_state == PKVM_PTDEV_ATTACHING) {
 		ret = 0;
 	} else if (ret && ret != -EBUSY && !ptdev->touched_mmio_range_count) {
 		ptdev->mmio_metadata_valid = false;
 		memset(&ptdev->mmio_metadata, 0, sizeof(ptdev->mmio_metadata));
 	}
+	goto out;
+
+rollback:
+	ret = pkvm_rollback_ptdev_mmio_contract_locked(vm, ptdev, ret);
 out:
 	if (busy) {
 		pkvm_spin_lock(&vm->lock);
@@ -1020,6 +1128,7 @@ out:
 		pkvm_spin_unlock(&vm->lock);
 	}
 	pkvm_spin_unlock(&ptdev->lock);
+	pkvm_ptdev_groups_unlock();
 	pkvm_put_ptdev(ptdev);
 	return ret;
 }

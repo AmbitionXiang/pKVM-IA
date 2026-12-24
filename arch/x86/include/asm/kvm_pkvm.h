@@ -36,6 +36,8 @@ struct pkvm_boot_ptdev_bar_entry {
 struct pkvm_boot_ptdev_manifest_entry {
 	u16 bdf;
 	u16 flags;
+	/* Boot-local isolation group, independent of Linux IOMMU group IDs. */
+	u16 group_id;
 	struct pkvm_boot_ptdev_bar_entry bars[PCI_STD_NUM_BARS];
 };
 #endif
@@ -62,6 +64,7 @@ struct pkvm_hyp {
 #ifdef CONFIG_PKVM_INTEL
 	/* Boot ptdev manifest */
 	u16 boot_ptdev_cnt;
+	u16 boot_ptdev_group_cnt;
 	struct pkvm_boot_ptdev_manifest_entry
 		boot_ptdev_manifest[PKVM_MAX_BOOT_PTDEV_NUM];
 	/* SATC device BDF list */
@@ -711,6 +714,7 @@ u64 pkvm_total_reserve_pages(void);
 PKVM_DECLARE(void *, pkvm_early_alloc_page, (struct pkvm_memcache *mc));
 PKVM_DECLARE(void *, pkvm_early_alloc_contig, (unsigned int nr_pages));
 PKVM_DECLARE(void, pkvm_early_alloc_init, (void *virt, unsigned long size));
+PKVM_DECLARE(unsigned long, pkvm_hpa_backing_pages, (void));
 PKVM_DECLARE(int, pkvm_setup_per_cpu, (int cpu, unsigned long base,
 				       unsigned long pcpu_pa, unsigned long vcpu_pa));
 PKVM_DECLARE(unsigned int, pkvm_per_cpu_nr_pages, (void));

@@ -807,7 +807,7 @@ struct dmar_domain {
 	int vm_handle;
 	/* Binding readers hold one IOMMU lock; publication/clear holds all. */
 	struct pkvm_p2p_contract *p2p_contract;
-	/* PKVM: BDFs of devices that have pasid_setup_sl but not yet attach_ptdev */
+	/* Non-pt_domain entries awaiting guest DMA handoff or teardown. */
 #define MAX_PENDING_BDFS	8
 	struct pkvm_pending_ptdev pending_devs[MAX_PENDING_BDFS];
 	bool pending_dma_blocked;

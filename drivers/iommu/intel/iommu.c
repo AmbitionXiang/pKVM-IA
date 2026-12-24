@@ -32,6 +32,7 @@
 #include "perfmon.h"
 
 #ifdef __PKVM_HYP__
+#include <linux/range.h>
 #include "pkvm/memory.h"
 #undef phys_to_virt
 #define phys_to_virt __pkvm_va
@@ -1710,9 +1711,12 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 #endif
 
 #ifdef __PKVM_HYP__
-	ret = pkvm_iommu_p2p_check_binding(domain, PCI_DEVID(bus, devfn));
-	if (ret)
-		goto out_unlock;
+	/* Paused setup is checked again when DMA is enabled at handoff. */
+	if (!pkvm_iommu_setup_dma_blocked(domain, PCI_DEVID(bus, devfn))) {
+		ret = pkvm_iommu_p2p_check_binding(domain, PCI_DEVID(bus, devfn));
+		if (ret)
+			goto out_unlock;
+	}
 	ret = cache_tag_assign_domain(domain, did, &dev, IOMMU_NO_PASID);
 	if (ret)
 		goto out_unlock;
@@ -1730,8 +1734,8 @@ int domain_context_mapping_one(struct dmar_domain *domain,
 	context_set_translation_type(context, translation);
 	context_set_fault_enable(context);
 #ifdef __PKVM_HYP__
-	/* VM domains may already contain guest-private mappings. */
-	if (domain->vm_handle < 0)
+	/* Owned groups must keep even HOST and UNBOUND entries paused. */
+	if (!pkvm_iommu_setup_dma_blocked(domain, PCI_DEVID(bus, devfn)))
 #endif
 		context_set_present(context);
 	if (!ecap_coherent(iommu->ecap))
@@ -2071,6 +2075,107 @@ int domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
 }
 
 #ifdef __PKVM_HYP__
+/* Keep the original mapping intact if no page is available for the split. */
+static int pkvm_dma_split_mmio_pte(struct dmar_domain *domain,
+				   struct dma_pte *pte, int level)
+{
+	struct dma_pte old = { .val = READ_ONCE(pte->val) };
+	struct dma_pte *child;
+	u64 phys = dma_pte_addr(&old);
+	u64 size = level_size(level - 1) << VTD_PAGE_SHIFT;
+	u64 attr = (old.val & ~VTD_PAGE_MASK) | DMA_PTE_MAPPED;
+	u64 table_attr = DMA_PTE_READ | DMA_PTE_WRITE | DMA_PTE_MAPPED;
+	unsigned int i;
+
+	child = pop_pkvm_memcache_page(&domain->mc, pkvm_phys_to_virt);
+	if (!child)
+		return -ENOMEM;
+
+	if (level == 2)
+		attr &= ~DMA_PTE_LARGE_PAGE;
+	for (i = 0; i < VTD_PAGE_SIZE / sizeof(*child); i++)
+		child[i].val = (phys + i * size) | attr;
+	domain_flush_cache(domain, child, VTD_PAGE_SIZE);
+
+	if (domain->use_first_level)
+		table_attr |= DMA_FL_PTE_US | DMA_FL_PTE_ACCESS;
+	WRITE_ONCE(pte->val, virt_to_phys(child) | table_attr);
+	domain_flush_cache(domain, pte, sizeof(*pte));
+	return 0;
+}
+
+/* Retain intermediate tables: only the revoked MMIO leaves need clearing. */
+static int pkvm_dma_unmap_mmio_level(struct dmar_domain *domain,
+				     struct dma_pte *table, int level,
+				     const struct range *ranges,
+				     unsigned int nr_ranges, bool *changed)
+{
+	unsigned int i, r;
+
+	for (i = 0; i < VTD_PAGE_SIZE / sizeof(*table); i++) {
+		struct dma_pte *pte = &table[i];
+		bool overlap = false, covered = false;
+		u64 start, end;
+		int ret;
+
+		if (!dma_pte_present(pte))
+			continue;
+		if (level > 1 && !dma_pte_superpage(pte))
+			goto descend;
+
+		start = dma_pte_addr(pte);
+		end = start + (level_size(level) << VTD_PAGE_SHIFT) - 1;
+		for (r = 0; r < nr_ranges; r++) {
+			if (start > ranges[r].end || end < ranges[r].start)
+				continue;
+			overlap = true;
+			if (ranges[r].start <= start && end <= ranges[r].end) {
+				covered = true;
+				break;
+			}
+		}
+		if (!overlap)
+			continue;
+		if (covered) {
+			/* The caller validated MMIO ranges, which have no RAM pins. */
+			dma_clear_pte(pte);
+			domain_flush_cache(domain, pte, sizeof(*pte));
+			*changed = true;
+			continue;
+		}
+
+		/* Page-aligned ranges can only partially cover a superpage. */
+		ret = pkvm_dma_split_mmio_pte(domain, pte, level);
+		if (ret)
+			return ret;
+		*changed = true;
+descend:
+		ret = pkvm_dma_unmap_mmio_level(domain,
+						phys_to_virt(dma_pte_addr(pte)),
+						level - 1, ranges, nr_ranges,
+						changed);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Caller holds domain->lock and has revoked host EPT access to these ranges. */
+int pkvm_domain_unmap_mmio(struct dmar_domain *domain,
+			   const struct range *ranges, unsigned int nr_ranges)
+{
+	bool changed = false;
+	int ret;
+
+	ret = pkvm_dma_unmap_mmio_level(domain, domain->pgd,
+					agaw_to_level(domain->agaw),
+					ranges, nr_ranges, &changed);
+	/* Also drain partial work on allocation failure; splits change non-leaves. */
+	if (changed)
+		cache_tag_flush_range(domain, 0, ULONG_MAX, 0);
+	return ret;
+}
+
 /* Caller holds domain->lock; checking does not allocate page-table pages. */
 int pkvm_domain_range_empty(struct dmar_domain *domain, unsigned long pfn,
 			    unsigned long pages)
